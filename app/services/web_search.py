@@ -23,6 +23,22 @@ logger = logging.getLogger(__name__)
 
 _TIMEOUT = 10.0
 
+# Batch 4 — authoritative Uzbek source bias, confirmed with the user. Every
+# router-triggered web search here is inherently a "legal_rag" question (web search
+# never runs on conversational turns), so both tiers are passed to Exa's
+# `includeDomains` as a hard restriction rather than treating only the primary tier
+# as restrictive — Exa has no separate "soft preference" mechanism, and citing an
+# arbitrary unvetted site is a real liability for a legal assistant. Primary/official
+# sources still get preferred over secondary ones via the prompt instruction added
+# alongside the results in chat.py (context_markdown's "Live Web Search Results"
+# header), since the domain filter alone can't express a ranking between the two tiers.
+PRIMARY_DOMAINS = [
+    "lex.uz", "gov.uz", "prezident.uz", "parliament.gov.uz", "senat.uz",
+    "minjust.uz", "soliq.uz", "cbu.uz", "stat.uz",
+]
+SECONDARY_DOMAINS = ["norma.uz", "kun.uz", "gazeta.uz", "spot.uz"]
+_ALL_BIASED_DOMAINS = PRIMARY_DOMAINS + SECONDARY_DOMAINS
+
 
 async def _search_exa(query: str, api_key: str, max_results: int) -> Optional[List[Dict[str, Any]]]:
     headers = {"x-api-key": api_key, "Content-Type": "application/json"}
@@ -31,6 +47,7 @@ async def _search_exa(query: str, api_key: str, max_results: int) -> Optional[Li
         "type": "auto",
         "numResults": max_results,
         "contents": {"text": {"maxCharacters": 2000}},
+        "includeDomains": _ALL_BIASED_DOMAINS,
     }
     try:
         async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
@@ -38,7 +55,11 @@ async def _search_exa(query: str, api_key: str, max_results: int) -> Optional[Li
         if resp.status_code != 200:
             logger.warning(f"Exa search returned {resp.status_code}: {resp.text[:200]}")
             return None
-        return resp.json().get("results", [])
+        # No default: a malformed/unexpected body missing "results" entirely should
+        # fall through to the next provider, same as a network failure — only a
+        # genuine empty *list* (a real, completed, zero-match search) should
+        # short-circuit perform_web_search's fallback chain.
+        return resp.json().get("results")
     except Exception:
         logger.exception("Exa search failed")
         return None
@@ -110,20 +131,25 @@ async def perform_web_search(query: str, max_results: int = 5) -> List[Dict[str,
     silently if none are, or all fail. The toggle should never turn a working
     conversational answer into a hard error.
     """
+    # `results is None` means the provider errored/is misconfigured — fall through to the
+    # next one. `results == []` means it succeeded but the (domain-restricted, for Exa)
+    # query genuinely matched nothing — accept that as final rather than falling through to
+    # an unrestricted provider, which would silently defeat the Exa domain bias the moment
+    # it actually filters something out.
     if settings.EXA_API_KEY:
         results = await _search_exa(query, settings.EXA_API_KEY, max_results)
-        if results:
-            return _to_parent_documents(query, results, "exa")
+        if results is not None:
+            return _to_parent_documents(query, results, "exa") if results else []
 
     if settings.TAVILY_API_KEY:
         results = await _search_tavily(query, settings.TAVILY_API_KEY, max_results)
-        if results:
-            return _to_parent_documents(query, results, "tavily")
+        if results is not None:
+            return _to_parent_documents(query, results, "tavily") if results else []
 
     if settings.SERPER_API_KEY:
         results = await _search_serper(query, settings.SERPER_API_KEY, max_results)
-        if results:
-            return _to_parent_documents(query, results, "serper")
+        if results is not None:
+            return _to_parent_documents(query, results, "serper") if results else []
 
     if not settings.EXA_API_KEY and not settings.TAVILY_API_KEY and not settings.SERPER_API_KEY:
         logger.warning("Web search requested but no provider (EXA/TAVILY/SERPER) API key is configured.")

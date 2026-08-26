@@ -20,13 +20,21 @@ from app.database.queries import search_similar_chunks, fetch_document_parts
 logger = logging.getLogger(__name__)
 
 
-async def retrieve_context(question: str, top_k: int = 5) -> Dict[str, Any]:
+async def retrieve_context(
+    question: str, top_k: int = 5, already_cached: Dict[str, Dict[str, Any]] = None
+) -> Dict[str, Any]:
     """
     The complete RAG retrieval pipeline.
 
     Args:
-        question: The user's legal question in natural language.
-        top_k:    Number of chunks to retrieve from pgvector.
+        question:       The user's legal question in natural language.
+        top_k:          Number of chunks to retrieve from pgvector.
+        already_cached: part_id -> parent_document dict for parts the caller already
+                         has full text for (session chunk memory). The vector search
+                         still runs — it's what tells us WHICH parts are relevant to
+                         THIS question, matched or not — but a matched part_id found
+                         here skips the `document_parts` text fetch and reuses the
+                         cached copy instead, since the text is immutable per part_id.
 
     Returns:
         Dictionary with:
@@ -36,6 +44,7 @@ async def retrieve_context(question: str, top_k: int = 5) -> Dict[str, Any]:
             - context_markdown: Combined doc text for the LLM prompt
     """
     logger.info(f"RAG retrieval | question: {question[:80]}...")
+    already_cached = already_cached or {}
 
     # Step 1: Embed the query via Gemini Embedding 2
     embedder = get_embedder()
@@ -51,10 +60,20 @@ async def retrieve_context(question: str, top_k: int = 5) -> Dict[str, Any]:
 
     # Step 3: Get unique document part IDs
     part_ids = list(set(chunk["document_part_id"] for chunk in matched_chunks))
-    logger.info(f"Fetching {len(part_ids)} unique document parts (Mega-chunks)...")
+    ids_to_fetch = [pid for pid in part_ids if pid not in already_cached]
+    skipped = len(part_ids) - len(ids_to_fetch)
+    if skipped:
+        logger.info(f"{skipped} matched part(s) already in session memory — skipping their text fetch")
+    logger.info(f"Fetching {len(ids_to_fetch)} unique document parts (Mega-chunks)...")
 
-    # Step 4: Fetch full text of document parts
-    parent_documents = await fetch_document_parts(part_ids)
+    # Step 4: Fetch full text of document parts not already cached, then restore
+    # matched order (fetch order isn't guaranteed to match part_ids' order).
+    freshly_fetched = await fetch_document_parts(ids_to_fetch) if ids_to_fetch else []
+    fetched_by_id = {doc["id"]: doc for doc in freshly_fetched}
+    parent_documents = [
+        fetched_by_id[pid] if pid in fetched_by_id else already_cached[pid]
+        for pid in part_ids
+    ]
 
     # Step 5: Combine all parent Markdown into one context string
     context_markdown = "\n\n---\n\n".join(

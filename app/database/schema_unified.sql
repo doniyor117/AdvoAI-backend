@@ -231,4 +231,75 @@ CREATE TABLE IF NOT EXISTS public.uploaded_documents (
 CREATE INDEX IF NOT EXISTS idx_uploaded_documents_user
     ON public.uploaded_documents (user_id, created_at DESC);
 
+-- V7: Session chunk memory — a rolling-window cache of the actual TEXT of retrieved
+-- legal parts, keyed per session, so a follow-up turn can answer from chunks already
+-- surfaced this conversation without re-querying the vector DB, and without ever
+-- re-injecting a part that's already sitting in context. Storing `text` (not just an
+-- id) is the whole point: an id-only cache can only ever be used to SKIP re-injecting
+-- a part, which is unsafe unless the model still has that part's actual content in
+-- front of it — see CLAUDE.md "Findings" for why an id-only design was rejected.
+--
+-- `chunk_memory_turn` on chat_sessions is a per-session counter, incremented once per
+-- fresh-retrieval (non-conversational) turn — NOT wall-clock time, and NOT the same
+-- thing as chat_messages count. It's the clock the rolling window
+-- (CHUNK_MEMORY_WINDOW in queries.py, currently 3 turns) is measured against: a
+-- memory row's `last_used_turn` is refreshed whenever a later search re-matches
+-- that part (LRU), and a row is pruned once the session's counter has advanced
+-- past the window with no re-match.
+ALTER TABLE public.chat_sessions ADD COLUMN IF NOT EXISTS chunk_memory_turn integer NOT NULL DEFAULT 0;
+
+-- Column set mirrors what `fetch_document_parts`/`_to_parent_documents` already
+-- produce for a `parent_documents` entry, so a memory row can be dropped straight
+-- into the same context-render and `_build_citations` code paths a freshly
+-- retrieved part goes through — no separate rendering logic for "from memory" vs
+-- "just retrieved".
+CREATE TABLE IF NOT EXISTS public.session_chunk_memory (
+    session_id      uuid NOT NULL REFERENCES public.chat_sessions(id) ON DELETE CASCADE,
+    -- Deliberately NOT a foreign key to document_parts: this is a cache, not a source
+    -- of truth (see CLAUDE.md rules). A stale row left behind by a document re-ingest
+    -- or delete is harmless — it just ages out of the window normally — and
+    -- `delete_document` additionally sweeps orphaned rows immediately (see queries.py).
+    part_id         uuid NOT NULL,
+    source_doc_id   text,
+    root_title      text,
+    part_title      text,
+    part_index      integer,
+    source_url      text,
+    kind            text NOT NULL DEFAULT 'corpus',
+    text            text NOT NULL,
+    last_used_turn  integer NOT NULL,
+    last_used_at    timestamptz NOT NULL DEFAULT NOW(),
+    -- The chat_messages row for the turn that (re)matched this part. Batch 3b's
+    -- autocompaction anchors its verbatim boundary on the OLDEST still-resident
+    -- row's message_id, so it never summarizes away a message the model can still
+    -- ground an answer in via this cache. No FK: message rows are never deleted
+    -- (see CLAUDE.md rules), so referential integrity isn't load-bearing here.
+    message_id      uuid,
+    PRIMARY KEY (session_id, part_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_chunk_memory_session
+    ON public.session_chunk_memory (session_id);
+
+-- V8: message_id added after V7 first shipped (CREATE TABLE IF NOT EXISTS above is a
+-- no-op against an already-created table, so this needed its own ALTER — same
+-- lesson as V5's ADD COLUMN pattern below).
+ALTER TABLE public.session_chunk_memory ADD COLUMN IF NOT EXISTS message_id uuid;
+
+-- V9: Autocompaction (Batch 3b). Every chat_messages row is kept forever — the old
+-- delete_oldest_message/MAX_WINDOW_MESSAGES retention path is removed entirely.
+-- `summarized_through_message_id` tracks the newest message already folded into
+-- `session_summary`, so the background compaction pass knows which messages are
+-- "new" to summarize without ever deleting the ones it already folded in. A FK is
+-- safe here (unlike session_chunk_memory) because messages are never deleted.
+ALTER TABLE public.chat_sessions
+    ADD COLUMN IF NOT EXISTS summarized_through_message_id uuid REFERENCES public.chat_messages(id);
+
+-- V10: Router-decided web search (Batch 4). The router (route_query) now decides
+-- per-question whether live web search would help; this column is the user's
+-- account-level VETO over that decision (forces off, never forces on), replacing
+-- the old localStorage-only toggle so the preference follows the user across
+-- devices.
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS web_search_enabled boolean NOT NULL DEFAULT true;
+
 COMMIT;

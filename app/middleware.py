@@ -12,7 +12,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Any
 
-from fastapi import Request, HTTPException, Depends
+from fastapi import Request, Response, HTTPException, Depends
 from jose import JWTError, jwt
 
 from app.config import settings
@@ -21,6 +21,12 @@ logger = logging.getLogger(__name__)
 
 # Valid fingerprint: hex string, 16–64 chars
 _FINGERPRINT_RE = re.compile(r"^[a-f0-9]{16,64}$")
+
+# Sliding renewal: once less than this much of the token's life remains,
+# reissue on the next authenticated request instead of waiting for a hard
+# expiry. Keeps an actively-used session alive indefinitely without a
+# separate refresh-token flow.
+_RENEWAL_THRESHOLD_HOURS = 24
 
 
 # ── JWT Helpers ──────────────────────────────────────────────
@@ -42,14 +48,51 @@ def decode_access_token(token: str) -> Optional[dict]:
         return None
 
 
+def _maybe_renew(payload: dict, response: Optional[Response]) -> None:
+    """
+    If the token backing this request is within _RENEWAL_THRESHOLD_HOURS of
+    expiring, reissue it and hand the new token back to the client via a
+    response header (read by the frontend's authFetch) and, for same-origin
+    deployments, an updated cookie. No-ops if there's no Response to attach
+    the renewal to (e.g. a dependency called outside a normal request).
+    """
+    if response is None:
+        return
+    exp = payload.get("exp")
+    if not exp:
+        return
+    expires_at = datetime.fromtimestamp(exp, tz=timezone.utc)
+    remaining = expires_at - datetime.now(timezone.utc)
+    if remaining > timedelta(hours=_RENEWAL_THRESHOLD_HOURS):
+        return
+
+    new_token = create_access_token({"sub": payload.get("sub"), "role": payload.get("role")})
+    response.headers["X-Renewed-Token"] = new_token
+
+    is_production = settings.ENVIRONMENT != "development"
+    max_age_seconds = settings.JWT_EXPIRY_HOURS * 3600
+    response.set_cookie(
+        key="advoai_token",
+        value=new_token,
+        httponly=True,
+        secure=is_production,
+        samesite="none" if is_production else "lax",
+        max_age=max_age_seconds,
+        path="/",
+    )
+
+
 # ── Auth Dependencies ────────────────────────────────────────
 
-async def get_current_user(request: Request) -> Optional[Dict[str, Any]]:
+async def get_current_user(request: Request, response: Response = None) -> Optional[Dict[str, Any]]:
     """
     Extracts and validates JWT from Authorization header or cookies.
     Checks header first (for cross-domain/mobile), falls back to cookies.
     Returns user dict or None for unauthenticated (guest) users.
     Does NOT raise — returns None for guests.
+
+    Transparently renews the token (see _maybe_renew) when it's close to
+    expiring, so an actively-used session never hits a hard logout.
     """
     token = None
     auth_header = request.headers.get("Authorization", "")
@@ -71,16 +114,18 @@ async def get_current_user(request: Request) -> Optional[Dict[str, Any]]:
     if not user or not user.get("is_active"):
         return None
 
+    _maybe_renew(payload, response)
+
     return user
 
 
-async def require_auth(request: Request) -> Dict[str, Any]:
+async def require_auth(request: Request, response: Response = None) -> Dict[str, Any]:
     """
     Dependency that REQUIRES a valid authenticated user.
     Raises 401 if no valid JWT is present.
     Raises 403 if user is banned.
     """
-    user = await get_current_user(request)
+    user = await get_current_user(request, response)
     if not user:
         raise HTTPException(status_code=401, detail="Authentication required. Please log in.")
 
@@ -93,24 +138,24 @@ async def require_auth(request: Request) -> Dict[str, Any]:
     return user
 
 
-async def require_admin(request: Request) -> Dict[str, Any]:
+async def require_admin(request: Request, response: Response = None) -> Dict[str, Any]:
     """
     Dependency that REQUIRES an admin or root_admin user.
     Raises 403 if user is not an admin or root_admin.
     """
-    user = await require_auth(request)
+    user = await require_auth(request, response)
     if user.get("role") not in ("admin", "root_admin"):
         raise HTTPException(status_code=403, detail="Admin access required.")
     return user
 
 
-async def require_root_admin(request: Request) -> Dict[str, Any]:
+async def require_root_admin(request: Request, response: Response = None) -> Dict[str, Any]:
     """
     Dependency that REQUIRES a root_admin user.
     Root admin accounts can only be assigned directly in the database.
     Raises 403 if user is not root_admin.
     """
-    user = await require_auth(request)
+    user = await require_auth(request, response)
     if user.get("role") != "root_admin":
         raise HTTPException(
             status_code=403,

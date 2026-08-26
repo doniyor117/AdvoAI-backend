@@ -136,7 +136,14 @@ class GeminiClient:
         self.main_model = main_model
         self.router_model = router_model
         self.custom_main_prompt = custom_main_prompt
-        self.custom_router_prompt = custom_router_prompt
+        if custom_router_prompt:
+            # An admin-supplied router prompt replaces ROUTER_SYSTEM_PROMPT wholesale and won't
+            # know about needs_web — append it so web-search routing doesn't silently go dark.
+            from app.services.prompts import ROUTER_NEEDS_WEB_APPENDIX
+            self.custom_router_prompt = custom_router_prompt + ROUTER_NEEDS_WEB_APPENDIX
+            logger.warning("🧠 Custom router prompt active — appended NEEDS_WEB requirement to preserve web-search routing")
+        else:
+            self.custom_router_prompt = None
 
         logger.info(f"🤖 Main LLM initialized: {self.main_model}")
         logger.info(f"🧠 Router LLM initialized: {self.router_model}")
@@ -195,6 +202,11 @@ class GeminiClient:
     # How much of an attached document the router gets to see. Enough to identify the
     # document type and subject matter; small enough to keep routing fast and cheap.
     ROUTER_DOC_EXCERPT_CHARS = 2000
+
+    # How many of the most recent history turns get their attachments actually
+    # rehydrated (see ask() below) — independent of how many turns get their TEXT
+    # replayed, which since Batch 3b is unbounded until autocompaction fires.
+    ATTACHMENT_REHYDRATION_WINDOW = 12
 
     async def route_query(
         self,
@@ -302,6 +314,10 @@ class GeminiClient:
                 if isinstance(ideal_top_k, (int, float)) or (isinstance(ideal_top_k, str) and str(ideal_top_k).isdigit()):
                     routed["ideal_top_k"] = max(3, min(10, int(ideal_top_k)))
 
+                # Batch 4: router-decided web search. Defaults to False — an absent or
+                # malformed field must never silently turn web search on.
+                routed["needs_web"] = bool(data.get("needs_web", False))
+
                 contract_type = data.get("contract_type")
                 if isinstance(contract_type, str) and contract_type.strip():
                     routed["contract_type"] = contract_type.strip()
@@ -324,6 +340,7 @@ class GeminiClient:
         is_conversational: bool = False,
         attachments: list = None,
         document_ids: list = None,
+        memory_markdown: str = "",
     ) -> Dict[str, Any]:
         """
         Answers the user's question. If is_conversational=True, ignores context_markdown.
@@ -344,12 +361,24 @@ class GeminiClient:
 
         # 1. Map prior history turns to Native Gemini Content objects.
         #    Each historical user turn is rebuilt WITH its documents, not just its text.
+        #
+        # Since Batch 3b, `structured_history` is everything not yet folded into the
+        # archive summary — which can span far more than a dozen turns before
+        # autocompaction (~500k tokens) ever fires. Rehydrating an attachment means an
+        # R2 fetch + a Gemini file-handle mint (media) or inlining its full extracted
+        # text (documents) — doing that for EVERY historical attachment on EVERY turn
+        # would silently turn a long document-heavy session into a slow, expensive,
+        # eventually 413-failing request well before the token threshold catches it.
+        # Text replay stays unbounded (that's the point of Batch 3b); attachment
+        # rehydration stays bounded to the same recency window the old fixed-12 replay
+        # used, applied only to attachments — older turns still replay as plain text.
+        rehydrate_from = max(0, len(structured_history or []) - self.ATTACHMENT_REHYDRATION_WINDOW)
         if structured_history:
-            for msg in structured_history:
+            for i, msg in enumerate(structured_history):
                 # 'user' or 'assistant' -> 'user' or 'model' for Gemini
                 role = "user" if msg["role"] == "user" else "model"
                 parts = []
-                if role == "user":
+                if role == "user" and i >= rehydrate_from:
                     hist_doc_ids = doc_ids_from_message(msg)
                     if hist_doc_ids:
                         try:
@@ -362,9 +391,10 @@ class GeminiClient:
         # 2. Build current turn (Context Injection)
         final_prompt = ""
         if is_conversational:
-            if session_summary:
+            if session_summary or memory_markdown:
                 final_prompt = CONVERSATIONAL_PROMPT_TEMPLATE.format(
-                    session_summary=session_summary,
+                    session_summary=session_summary or "(none)",
+                    memory_markdown=memory_markdown or "(none)",
                     question=question,
                 )
             else:
@@ -645,6 +675,27 @@ class GeminiClient:
         summary = final_text.strip()
         logger.info(f"📋 Archive Summary updated ({len(summary)} chars)")
         return summary
+
+    # Fallback used only if the real count_tokens call fails (network hiccup, etc).
+    # ~4 chars/token is the standard rough estimate for English/Latin-script text;
+    # it's a safety net, not the primary measurement — see estimate_tokens below.
+    _CHARS_PER_TOKEN_FALLBACK = 4
+
+    async def estimate_tokens(self, text: str) -> int:
+        """Real token count for `text` via the Gemini API's own tokenizer — used by
+        Batch 3b's autocompaction trigger, which must react to actual token weight
+        (chunk-heavy legal text and prose tokenize very differently), not a char
+        heuristic. Falls back to a char-based estimate only if the API call itself
+        fails, so a transient network error can't silently disable compaction."""
+        if not text:
+            return 0
+        try:
+            client = api_key_manager.get_current_client()
+            result = await client.aio.models.count_tokens(model=self.main_model, contents=text)
+            return result.total_tokens
+        except Exception:
+            logger.warning("count_tokens API call failed; falling back to char-based estimate")
+            return len(text) // self._CHARS_PER_TOKEN_FALLBACK
 
     async def generate_title(self, first_message: str) -> str:
         """Generates a short chat title from the user's first message."""

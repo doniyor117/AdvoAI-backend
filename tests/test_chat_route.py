@@ -17,13 +17,22 @@ client = TestClient(app)
 @patch('app.routes.chat.retrieve_context', new_callable=AsyncMock)
 @patch('app.routes.chat.get_session_by_id', new_callable=AsyncMock)
 @patch('app.routes.chat.get_session_messages', new_callable=AsyncMock)
+@patch('app.routes.chat.get_session_chunk_memory', new_callable=AsyncMock)
+@patch('app.routes.chat.bump_chunk_memory_turn', new_callable=AsyncMock)
+@patch('app.routes.chat.prune_session_chunk_memory', new_callable=AsyncMock)
+@patch('app.routes.chat.upsert_session_chunk_memory', new_callable=AsyncMock)
 @patch('app.database.queries.get_setting', new_callable=AsyncMock)
 @patch('app.routes.chat.log_router_analytics', new_callable=AsyncMock)
-def test_ask_advoai_search_intent(mock_log, mock_get_setting, mock_get_messages, mock_get_session, mock_retrieve, mock_get_llm):
+def test_ask_advoai_search_intent(
+    mock_log, mock_get_setting, mock_upsert_memory, mock_prune_memory, mock_bump_turn,
+    mock_get_chunk_memory, mock_get_messages, mock_get_session, mock_retrieve, mock_get_llm,
+):
     # Setup mocks
     mock_get_session.return_value = {"id": "session_123", "user_id": "test_user_id"}
     mock_get_messages.return_value = []
-    
+    mock_get_chunk_memory.return_value = []
+    mock_bump_turn.return_value = 1
+
     mock_llm_instance = AsyncMock()
     mock_llm_instance.route_query.return_value = {"intent": "legal_rag", "search_query": "law search"}
     mock_llm_instance.ask.return_value = {
@@ -37,7 +46,7 @@ def test_ask_advoai_search_intent(mock_log, mock_get_setting, mock_get_messages,
     mock_retrieve.return_value = {
         "matched_chunks": [{"id": "chunk_1"}],
         "parent_documents": [
-            {"source_doc_id": "doc_1", "title": "Doc 1", "full_markdown": "Markdown text", "source_url": "url"}
+            {"id": "part_1", "source_doc_id": "doc_1", "title": "Doc 1", "full_markdown": "Markdown text", "source_url": "url"}
         ],
         "context_markdown": "Markdown text"
     }
@@ -60,13 +69,17 @@ def test_ask_advoai_search_intent(mock_log, mock_get_setting, mock_get_messages,
 @patch('app.routes.chat.get_llm_client', new_callable=AsyncMock)
 @patch('app.routes.chat.create_session', new_callable=AsyncMock)
 @patch('app.routes.chat.get_session_messages', new_callable=AsyncMock)
+@patch('app.routes.chat.get_session_chunk_memory', new_callable=AsyncMock)
 @patch('app.database.queries.get_setting', new_callable=AsyncMock)
 @patch('app.routes.chat.log_router_analytics', new_callable=AsyncMock)
-def test_ask_advoai_conversational_intent(mock_log, mock_get_setting, mock_get_messages, mock_create_session, mock_get_llm):
+def test_ask_advoai_conversational_intent(
+    mock_log, mock_get_setting, mock_get_chunk_memory, mock_get_messages, mock_create_session, mock_get_llm,
+):
     # Setup mocks
     mock_create_session.return_value = {"id": "session_new", "user_id": "test_user_id"}
     mock_get_messages.return_value = []
-    
+    mock_get_chunk_memory.return_value = []
+
     mock_llm_instance = AsyncMock()
     mock_llm_instance.route_query.return_value = {"intent": "conversational", "search_query": ""}
     mock_llm_instance.ask.return_value = {

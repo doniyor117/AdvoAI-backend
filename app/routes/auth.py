@@ -100,6 +100,7 @@ def _user_to_response(user: dict) -> dict:
         "has_password": bool(user.get("password_hash")),
         "is_google_linked": bool(user.get("google_id")),
         "allow_data_collection": user.get("allow_data_collection", True),
+        "web_search_enabled": user.get("web_search_enabled", True),
         "terms_accepted": bool(user.get("terms_accepted_at")),
     }
 
@@ -363,3 +364,25 @@ async def update_me(request: Request, body: UpdateProfileRequest):
     logger.info(f"User profile updated: {user['email']}")
 
     return {"message": "Profile updated.", "user": _user_to_response(updated)}
+
+
+class UpdateWebSearchPreferenceRequest(BaseModel):
+    enabled: bool
+
+
+@router.patch("/me/web-search")
+async def update_web_search_preference_route(request: Request, body: UpdateWebSearchPreferenceRequest):
+    """
+    Sets the user's account-level veto over router-decided web search (Batch 4).
+    Persisted so it follows the user across devices, replacing the old
+    localStorage-only toggle.
+    """
+    user = await get_current_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated.")
+
+    from app.database.queries import update_web_search_preference
+    await update_web_search_preference(str(user["id"]), body.enabled)
+
+    updated = await get_user_by_id(str(user["id"]))
+    return {"user": _user_to_response(updated)}

@@ -6,11 +6,14 @@ runs the pipeline, maintains a Hybrid Sliding Window chat history,
 and returns the grounded answer.
 """
 
+import json
 import logging
 import os
+import re
 import tempfile
 import asyncio
 import mimetypes
+import uuid
 from typing import Optional, Dict, Any, List
 
 from fastapi import APIRouter, HTTPException, Depends, Request, BackgroundTasks, UploadFile, File
@@ -29,11 +32,14 @@ from app.services.rate_limiter import check_upload_limit
 from app.services.storage import upload_file_to_s3, download_file_from_s3, generate_presigned_url
 from app.middleware import require_rate_limit, get_current_user
 from app.database.queries import (
-    get_session_by_id, update_session_summary,
+    get_session_by_id, update_session_summary, update_summarized_through,
     create_session, rename_session,
-    insert_message, get_session_messages, delete_oldest_message,
+    insert_message, get_session_messages,
     log_router_analytics, create_uploaded_document, get_uploaded_documents,
-    documents_not_owned_by, delete_message
+    documents_not_owned_by, delete_message,
+    get_session_chunk_memory, bump_chunk_memory_turn,
+    upsert_session_chunk_memory, prune_session_chunk_memory, CHUNK_MEMORY_WINDOW,
+    mark_chunk_memory_turn_message, get_oldest_chunk_memory_message_id,
 )
 from app.services.converter import fetch_and_convert_url
 from app.services.web_search import perform_web_search
@@ -150,6 +156,16 @@ async def _rollback_user_message(message_id: Optional[str]) -> None:
         logger.warning(f"Could not roll back pre-saved user message {message_id}")
 
 
+def _is_uuid(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        uuid.UUID(value)
+        return True
+    except ValueError:
+        return False
+
+
 def _citation_label(doc: dict) -> str:
     """Human label for a citation chip: the code's name, plus which part of it."""
     root = doc.get("root_title") or "Untitled Document"
@@ -169,42 +185,109 @@ def _citation_url(doc: dict) -> str:
     return f"https://lex.uz/docs/{doc_id}" if doc_id else "#"
 
 
-def _build_citations(rag_result: dict, is_conversational: bool) -> list:
+_CITATION_BLOCK_RE = re.compile(r"<!--CITATIONS:(\[.*?\])-->\s*$", re.DOTALL)
+
+
+def _extract_citation_quotes(answer: str, num_refs: int) -> tuple[str, Dict[int, str]]:
+    """Strips the model's hidden `<!--CITATIONS:[...]-->` block from its raw answer
+    and returns (visible_answer, {ref_index (1-based): verbatim_quote}).
+
+    Malformed or missing blocks degrade to an empty map rather than raising —
+    the caller then falls back to today's whole-part citation behavior, per the
+    plan's explicit fallback rule, instead of the user losing citations entirely
+    over a model formatting slip.
+    """
+    match = _CITATION_BLOCK_RE.search(answer)
+    if not match:
+        return answer, {}
+
+    visible = answer[:match.start()].rstrip()
+    quotes: Dict[int, str] = {}
+    try:
+        parsed = json.loads(match.group(1))
+        for entry in parsed:
+            ref = entry.get("ref")
+            quote = entry.get("quote")
+            if isinstance(ref, int) and 1 <= ref <= num_refs and isinstance(quote, str) and quote.strip():
+                quotes[ref] = quote.strip()
+    except (json.JSONDecodeError, TypeError, AttributeError):
+        logger.warning("Malformed citation block from model; falling back to whole-part citations")
+        return visible, {}
+
+    return visible, quotes
+
+
+def _build_citations(
+    rag_result: dict,
+    is_conversational: bool,
+    ref_quotes: Optional[Dict[int, str]] = None,
+    fresh_ids: Optional[set] = None,
+) -> list:
     """One entry per matched document part, deduplicated by part id.
 
     `kind` ('corpus' | 'web') tells the frontend how to open a citation: corpus
     citations resolve through `/api/documents/{id}/full`, web citations open
     `source_url` directly and must never be mistaken for a vetted legal source.
+
+    `ref_quotes` maps a part's 1-based position in `parent_documents` (the same
+    order the "[REF n]" tags were assigned in) to the verbatim excerpt the model
+    said it actually used. When present and non-empty, a retrieved-but-unused
+    part (no quote) is dropped entirely rather than shown as if it were relied
+    on — "Huquqiy bazamizdan (N)" then reflects what was actually cited.
+
+    `fresh_ids` — since Batch 3, `parent_documents` here is the MERGED session
+    chunk memory window (this turn's fresh retrieval + parts from earlier turns
+    still in the window), not just what this turn searched for. When the quote
+    block is missing/unparseable (`ref_quotes` empty), the fallback must not cite
+    the whole merged window — that would surface parts from turns ago that this
+    specific answer never touched, the exact "wrong section highlighted" bug this
+    feature exists to fix. So the fallback is restricted to `fresh_ids` (this
+    turn's own matches) when given; older memory-only parts are never citable
+    without an explicit quote pointing at them.
     """
     if is_conversational:
         return []
     seen, out = set(), []
-    for doc in rag_result.get("parent_documents", []):
+    for i, doc in enumerate(rag_result.get("parent_documents", [])):
         part_id = doc.get("id")
         if part_id in seen:
             continue
+        quote = ref_quotes.get(i + 1) if ref_quotes else None
+        if ref_quotes:
+            if quote is None:
+                continue
+        elif fresh_ids is not None and part_id not in fresh_ids:
+            continue
         seen.add(part_id)
-        out.append({
+        cit = {
             "id": doc.get("source_doc_id"),
             "part_id": part_id,
             "title": _citation_label(doc),
             "source_url": _citation_url(doc),
             "text": doc.get("full_markdown") or "",
             "kind": doc.get("kind", "corpus"),
-        })
+        }
+        if quote:
+            cit["quote"] = quote
+        out.append(cit)
     return out
 
 
-def safe_citations_for_storage(rag_result: dict, is_conversational: bool) -> list:
+def safe_citations_for_storage(
+    rag_result: dict,
+    is_conversational: bool,
+    ref_quotes: Optional[Dict[int, str]] = None,
+    fresh_ids: Optional[set] = None,
+) -> list:
     """Citation metadata for the `sources` column.
 
     Same shape as the live citations so a reloaded chat renders identically, minus
     `text`: a part is 20k+ chars and there can be several per answer, so persisting
-    the bodies would bloat every row.
+    the bodies would bloat every row. `quote` is kept — it's short by construction.
     """
     return [
         {k: v for k, v in cit.items() if k != "text"}
-        for cit in _build_citations(rag_result, is_conversational)
+        for cit in _build_citations(rag_result, is_conversational, ref_quotes, fresh_ids)
     ]
 
 
@@ -267,10 +350,24 @@ async def _await_file_active(client: Any, file: Any, max_wait_seconds: int = 30)
     return file
 
 
-# How many recent messages are replayed to the LLM each turn. Deliberately smaller than
-# the DB retention window (MAX_WINDOW_MESSAGES) — retention protects history from being
-# deleted, this bounds per-turn token cost.
-LLM_HISTORY_MESSAGES = 12
+# Generous safety ceiling on how many messages a single fetch pulls — not a design
+# cap. Batch 3b's autocompaction is what's supposed to keep a real session's
+# unsummarized tail well under this; this constant only exists so one pathological
+# session can't make a single query pull in an unbounded number of rows.
+MESSAGE_FETCH_CEILING = 2000
+
+
+async def _unsummarized_messages(session_id: str, summarized_through_message_id: Optional[str]) -> list:
+    """Every message not yet folded into `session_summary`, chronological — this is
+    what gets replayed to the LLM each turn. Replaces the old fixed 12-message replay
+    cap: with autocompaction (Batch 3b) now controlling actual payload size via real
+    token estimation, an arbitrary message-count cap on top of it would just silently
+    hide history that compaction hasn't decided needs summarizing yet."""
+    all_messages = await get_session_messages(session_id, limit=MESSAGE_FETCH_CEILING)
+    if not summarized_through_message_id:
+        return all_messages
+    idx = next((i for i, m in enumerate(all_messages) if m["id"] == summarized_through_message_id), None)
+    return all_messages[idx + 1:] if idx is not None else all_messages
 
 
 class FileAttachment(BaseModel):
@@ -297,7 +394,42 @@ class ChatRequest(BaseModel):
     session_id: Optional[str] = Field(default=None, description="Chat session ID for conversation continuity.")
     top_k: int = Field(default=5, description="Number of chunks to retrieve.")
     attachments: Optional[List[FileAttachment]] = Field(default=None, description="Optional list of attached files.")
-    use_web_search: bool = Field(default=False, description="Augment retrieval with live web search results.")
+    use_web_search: bool = Field(
+        default=False,
+        description=(
+            "Deprecated since Batch 4 — web search is now router-decided per question, "
+            "with the user's account-level `web_search_enabled` preference (PATCH "
+            "/api/auth/me/web-search) acting as a veto. This field is accepted for "
+            "older clients but no longer read."
+        ),
+    )
+
+# Batch 3b — autocompaction. Nothing is ever deleted: every chat_messages row stays
+# in the DB and keeps rendering in the UI forever. Compaction only shrinks what gets
+# SENT to the LLM, by folding older turns into `session_summary` (the existing
+# archive-summary mechanism, reused as-is) and advancing
+# `summarized_through_message_id` so they're skipped on future turns and future
+# compaction passes. The old `delete_oldest_message`/`MAX_WINDOW_MESSAGES` retention
+# path predated this requirement and directly conflicted with it — removed entirely,
+# not worked around.
+AUTOCOMPACT_TOKEN_THRESHOLD = 500_000
+# How many messages immediately before the memory-window anchor stay verbatim even
+# though they're outside the chunk-memory window itself — confirmed with the user
+# specifically because the window is measured in fresh-retrieval TURNS (not a fixed
+# message count), so "the window" alone doesn't pin down a message boundary on its own.
+AUTOCOMPACT_VERBATIM_BUFFER = 5
+
+
+def _render_message_for_archive(msg: dict) -> str:
+    line = f"{msg['role'].capitalize()}: {msg['content']}"
+    # Record that a document was involved, otherwise folding a message into the
+    # summary erases every trace that it ever existed.
+    names = [a.get("display_name") for a in (msg.get("attachments") or [])
+             if isinstance(a, dict) and a.get("display_name")]
+    if names:
+        line += f"\n[attached: {', '.join(names)}]"
+    return line
+
 
 async def _background_history_maintenance(
     session_id: str,
@@ -307,43 +439,10 @@ async def _background_history_maintenance(
     session_summary: str
 ):
     """
-    Runs in the background to summarize the sliding window and generate session titles,
-    preventing long blocking API responses.
+    Runs in the background to (maybe) compact old history into the archive summary
+    and generate session titles, preventing long blocking API responses.
     """
     try:
-        # Retention: how many messages stay in the DB before being folded into the
-        # archive summary. Commit 97db6a3 raised this to 40 to stop premature deletion;
-        # 7093947 silently regressed it to 10. Note this is NOT the same knob as how
-        # many messages get fed to the LLM (see LLM_HISTORY_MESSAGES).
-        MAX_WINDOW_MESSAGES = 40
-        current_messages = await get_session_messages(session_id, limit=100)
-        
-        if len(current_messages) > MAX_WINDOW_MESSAGES:
-            dropped_messages = []
-            while len(current_messages) > MAX_WINDOW_MESSAGES:
-                oldest = await delete_oldest_message(session_id)
-                if oldest:
-                    dropped_messages.append(oldest)
-                    current_messages.pop(0)
-            
-            if dropped_messages:
-                def _render(msg):
-                    line = f"{msg['role'].capitalize()}: {msg['content']}"
-                    # Record that a document was involved, otherwise folding a message
-                    # into the summary erases every trace that it ever existed.
-                    names = [a.get("display_name") for a in (msg.get("attachments") or [])
-                             if isinstance(a, dict) and a.get("display_name")]
-                    if names:
-                        line += f"\n[attached: {', '.join(names)}]"
-                    return line
-
-                dropped_text = "\n\n".join(_render(msg) for msg in dropped_messages)
-                new_summary = await client.summarize_archive(
-                    old_messages=dropped_text,
-                    previous_summary=session_summary
-                )
-                await update_session_summary(session_id, new_summary)
-
         # Auto-title on first message
         if not recent_messages:  # If it was empty before this query
             try:
@@ -351,6 +450,77 @@ async def _background_history_maintenance(
                 await rename_session(session_id, title)
             except Exception as te:
                 logger.warning(f"Title generation failed: {te}")
+
+        # ── Autocompaction ───────────────────────────────────
+        # Estimate what NEXT turn's payload would look like from here: the current
+        # chunk-memory window's text + the not-yet-summarized message history +
+        # the running summary. (The fixed system prompt's own token cost is
+        # comparatively tiny and constant, so it's not part of what's being measured
+        # for growth — only counted implicitly via the ~500k headroom.)
+        memory_rows = await get_session_chunk_memory(session_id)
+        memory_text = "\n\n".join(m.get("full_markdown") or "" for m in memory_rows)
+        history_text = "\n\n".join(_render_message_for_archive(m) for m in recent_messages)
+        combined = f"{session_summary}\n\n{memory_text}\n\n{history_text}"
+
+        # A real count_tokens call hits the Gemini API — worth paying for the actual
+        # trigger decision, not worth paying on every turn of every chat just to
+        # conclude "nowhere close." 2 chars/token is a deliberately conservative
+        # (low) estimate — Cyrillic/Uzbek legal prose tends to run MORE tokens per
+        # char than English, not fewer — so this gate only ever skips the real call
+        # when it's genuinely impossible to be near the threshold, never the reverse.
+        if len(combined) < AUTOCOMPACT_TOKEN_THRESHOLD * 2:
+            return
+
+        estimated_tokens = await client.estimate_tokens(combined)
+        logger.info(f"Session {session_id} estimated payload: {estimated_tokens:,} tokens")
+
+        if estimated_tokens <= AUTOCOMPACT_TOKEN_THRESHOLD:
+            return
+
+        # Anchor: the oldest message that fetched/re-matched a part still in the
+        # chunk-memory window. Everything from AUTOCOMPACT_VERBATIM_BUFFER messages
+        # before that anchor onward must survive verbatim — it's what the model needs
+        # to keep answering follow-ups grounded in the chunks it can still see.
+        anchor_id = await get_oldest_chunk_memory_message_id(session_id)
+        all_messages = await get_session_messages(session_id, limit=MESSAGE_FETCH_CEILING)
+
+        if anchor_id:
+            anchor_idx = next((i for i, m in enumerate(all_messages) if m["id"] == anchor_id), None)
+        else:
+            anchor_idx = None
+
+        if anchor_idx is not None:
+            verbatim_start = max(0, anchor_idx - AUTOCOMPACT_VERBATIM_BUFFER)
+        else:
+            # No chunk memory anchor (conversational-only session, or memory already
+            # empty) — fall back to keeping the same trailing buffer verbatim.
+            verbatim_start = max(0, len(all_messages) - AUTOCOMPACT_VERBATIM_BUFFER)
+
+        # Already-summarized messages must never be re-folded — find where the last
+        # compaction pass left off and only summarize what's genuinely new since then.
+        summarized_through_idx = -1
+        session = await get_session_by_id(session_id)
+        summarized_through_id = session.get("summarized_through_message_id") if session else None
+        if summarized_through_id:
+            found = next((i for i, m in enumerate(all_messages) if m["id"] == summarized_through_id), None)
+            if found is not None:
+                summarized_through_idx = found
+
+        to_fold = all_messages[summarized_through_idx + 1: verbatim_start]
+        if not to_fold:
+            return  # Everything that could be folded already has been.
+
+        folded_text = "\n\n".join(_render_message_for_archive(m) for m in to_fold)
+        new_summary = await client.summarize_archive(
+            old_messages=folded_text,
+            previous_summary=session_summary,
+        )
+        await update_session_summary(session_id, new_summary)
+        await update_summarized_through(session_id, to_fold[-1]["id"])
+        logger.info(
+            f"Session {session_id} compacted {len(to_fold)} message(s) into the archive "
+            f"summary (payload was {estimated_tokens:,} tokens)"
+        )
 
     except Exception as se:
         logger.warning(f"History update background task failed: {se}")
@@ -629,7 +799,9 @@ async def ask_advoai(
 
         if session_id:
             session_summary = session.get("session_summary", "")
-            recent_messages = await get_session_messages(session_id, limit=LLM_HISTORY_MESSAGES)
+            recent_messages = await _unsummarized_messages(
+                session_id, session.get("summarized_through_message_id")
+            )
 
         # ── 1b. Resolve this turn's attachments (needed BEFORE routing) ──
         document_ids = [att.document_id for att in (request.attachments or []) if att.document_id]
@@ -700,7 +872,12 @@ async def ask_advoai(
             if global_top_k and global_top_k.isdigit():
                 ideal_top_k = int(global_top_k)
                 logger.info(f"Overriding Top-K with global setting: {ideal_top_k}")
-        
+
+        # Hard clamp to 5, after any router/admin override — session chunk memory
+        # (below) is what keeps a multi-turn conversation grounded without repeated
+        # large fetches, so per-turn retrieval never needs to go higher than this.
+        ideal_top_k = min(ideal_top_k, 5)
+
         # "document_request" (drafting) skips retrieval exactly like conversational does:
         # the legal corpus rarely matches a drafting request directly, so routing it
         # through the RAG no-results guard would bail out before the model ever gets a
@@ -720,20 +897,31 @@ async def ask_advoai(
             logger.info(f"Detected {len(urls)} URLs in prompt. Fetching...")
             fetch_tasks = [fetch_and_convert_url(url) for url in urls]
             results = await asyncio.gather(*fetch_tasks, return_exceptions=True)
-            for url, res in zip(urls, results):
+            for idx, (url, res) in enumerate(zip(urls, results), start=1):
                 if isinstance(res, str):
                     url_contexts.append(f"### Content from {url}\n{res}")
                     url_parents.append({
+                        # A stable non-uuid "id" — matches the web_parents convention
+                        # (`web-{provider}-{idx}`) — so `_build_citations`'s seen-id
+                        # dedup keeps every fetched URL instead of collapsing them onto
+                        # a shared `None`, and the memory merge below has a real key to
+                        # index this entry by.
+                        "id": f"url-{idx}",
                         "source_doc_id": f"url-{url}",
                         "root_title": f"Webpage: {url}",
                         "source_url": url,
-                        "full_markdown": res
+                        "full_markdown": res,
+                        "kind": "web",
                     })
                 else:
                     logger.warning(f"Failed to fetch {url}: {res}")
 
         # ── 3. RAG retrieval pipeline (if needed) ───────────
         rag_result = {}
+        # Ids matched by THIS turn's own search (as opposed to riding along from the
+        # session memory window) — see _build_citations for why the no-quote fallback
+        # is restricted to these.
+        fresh_ids: Optional[set] = None
         # The router used to be able to return `create_contract` / `compare_contracts`,
         # and both branches SKIPPED retrieval. In production that made them a dumping
         # ground for any turn with an attachment: "Bu shartnomada qonunga zid shartlar
@@ -753,13 +941,51 @@ async def ask_advoai(
             intent = "legal_rag"
             is_conversational = False
 
-        # ── 3.5 Optional live web search ─────────────────────
+        # ── 3.2 Session chunk memory (Batch 3) ────────────────
+        # A rolling window of the ACTUAL TEXT of parts retrieved earlier in this
+        # conversation, keyed per session — see schema_unified.sql V7 and
+        # CLAUDE.md "Findings" for why storing content (not just ids) is what makes
+        # the dedup below safe. Guests have no session row to hang this on and keep
+        # today's stateless behavior. `chunk_memory_turn` ticks once per
+        # fresh-retrieval turn (not per message, not per wall-clock time) — a
+        # conversational follow-up reads the window without advancing or pruning it.
+        memory_rows: list = []
+        chunk_memory_turn: Optional[int] = None
+        memory_markdown = ""
+        if session_id:
+            if is_conversational:
+                memory_rows = await get_session_chunk_memory(session_id)
+            else:
+                chunk_memory_turn = await bump_chunk_memory_turn(session_id)
+                await prune_session_chunk_memory(session_id, chunk_memory_turn, CHUNK_MEMORY_WINDOW)
+                memory_rows = await get_session_chunk_memory(session_id)
+
+        if is_conversational and memory_rows:
+            # No REF tags here — conversational turns get no citation block and no
+            # dropdown (see prompts.py Mode B "Session Memory Exception" and
+            # CLAUDE.md rules). This is prose context only.
+            memory_markdown = "\n\n---\n\n".join(
+                f"Document: {p.get('root_title') or p.get('title') or ''}\n"
+                f"Part: {p.get('title') or ''}\n\n{p.get('full_markdown') or ''}"
+                for p in memory_rows
+            )
+
+        # ── 3.5 Router-decided live web search (Batch 4) ─────
+        # The router (route_query, above) already decided per-question whether this
+        # needs live web info — that's the trigger now, not a manual per-request flag.
+        # The user's own toggle is a VETO ONLY: it can force search off, but a user
+        # leaving it on never forces search on for a question the router didn't flag.
+        # `request.use_web_search` is accepted for backward compatibility with older
+        # frontend builds but no longer drives the decision.
         # Skipped on conversational turns: nothing is retrieved for them, so a web
         # result injected there would be cited with no corresponding grounding check —
         # the same false-provenance shape as showing a citation for an unretrieved
-        # answer. Guests can't spend the API key's search quota.
+        # answer. Guests can't spend the API key's search quota (no per-account
+        # preference to check, and no session to attribute usage to).
+        needs_web = bool(routing_data.get("needs_web", False))
         web_parents: list = []
-        if request.use_web_search and not is_conversational and user is not None:
+        if (needs_web and not is_conversational and user is not None
+                and user.get("web_search_enabled", True)):
             try:
                 web_parents = await perform_web_search(search_query)
             except Exception:
@@ -768,13 +994,22 @@ async def ask_advoai(
         if not is_conversational:
             # We always run RAG if it's not conversational, even with attachments!
             # Gemini 3 has a massive context window, so token overflow is not a concern.
+            # `already_cached`: if the vector search re-matches a part already sitting
+            # in session memory, skip re-fetching its text from document_parts — this
+            # is the "don't re-load the same chunk from the DB" half of session memory;
+            # the merge below is the separate "don't re-inject it twice" half.
             rag_result = await retrieve_context(
                 question=search_query,
                 top_k=ideal_top_k,
+                already_cached={m["id"]: m for m in memory_rows},
             )
 
-            # Guard: no corpus documents, no URL context, no web results
-            if not rag_result.get("parent_documents") and not url_contexts and not web_parents:
+            # Guard: no corpus documents, no URL context, no web results, AND nothing
+            # usable already sitting in session memory (a fresh search that comes up
+            # empty on a topic still under active discussion shouldn't dead-end the
+            # turn — the memory window below is merged in either way).
+            if (not rag_result.get("parent_documents") and not url_contexts
+                    and not web_parents and not memory_rows):
                 # If there are attachments, we still want the LLM to process them!
                 if not request.attachments:
                     return {
@@ -791,10 +1026,22 @@ async def ask_advoai(
             web_markdown = "\n\n".join(
                 f"#### {p['title']}\n{p['full_markdown']}" for p in web_parents
             )
+            # Scoped instruction (only present when web results actually exist) rather
+            # than a permanent addition to SYSTEM_PROMPT — the domain filter (Exa
+            # `includeDomains`, web_search.py) already restricts results to the
+            # confirmed domain list, but can't express a ranking WITHIN it.
+            web_header = (
+                "### Live Web Search Results\n"
+                "(Prefer official government sources — lex.uz, gov.uz, prezident.uz, "
+                "parliament.gov.uz, senat.uz, minjust.uz, soliq.uz, cbu.uz, stat.uz — "
+                "over general news coverage below when they cover the same fact. If a "
+                "claim rests only on a news source, say so rather than stating it with "
+                "the same confidence as an official one.)\n\n"
+            )
             existing_context = rag_result.get("context_markdown", "")
             rag_result["context_markdown"] = (
-                f"{existing_context}\n\n### Live Web Search Results\n\n{web_markdown}"
-                if existing_context else f"### Live Web Search Results\n\n{web_markdown}"
+                f"{existing_context}\n\n{web_header}{web_markdown}"
+                if existing_context else f"{web_header}{web_markdown}"
             )
             rag_result["parent_documents"] = rag_result.get("parent_documents", []) + web_parents
 
@@ -803,11 +1050,50 @@ async def ask_advoai(
             combined_url_text = "\n\n".join(url_contexts)
             existing_context = rag_result.get("context_markdown", "")
             rag_result["context_markdown"] = existing_context + "\n\n" + combined_url_text if existing_context else combined_url_text
-            
+
             # Add them as sources with proper metadata for citations
             parents = rag_result.get("parent_documents", [])
             parents.extend(url_parents)
             rag_result["parent_documents"] = parents
+
+        # Merge this turn's freshly retrieved parts with the (already-pruned) memory
+        # window, fresh copies winning on id collision. `fresh_this_turn` — NOT the
+        # merged list — is what gets upserted below: a part only sitting in memory
+        # because an earlier turn used it must not have its LRU clock refreshed just
+        # for silently riding along in this turn's context.
+        if not is_conversational:
+            fresh_this_turn = rag_result.get("parent_documents", [])
+            fresh_ids = {p.get("id") for p in fresh_this_turn}
+            merged_by_id: Dict[str, Any] = {p.get("id"): p for p in memory_rows}
+            for p in fresh_this_turn:
+                merged_by_id[p.get("id")] = p
+            merged_by_id.pop(None, None)
+            rag_result["parent_documents"] = list(merged_by_id.values())
+
+            if session_id and fresh_this_turn:
+                # Only real corpus parts belong in session_chunk_memory — its part_id
+                # column is uuid, and web/URL results are ephemeral, re-fetched-per-turn
+                # content anyway (their `id`s are synthetic strings like "web-exa-1" /
+                # "url-2", not uuids, which would otherwise fail the ::uuid cast in
+                # queries.upsert_session_chunk_memory and 500 the whole request).
+                cacheable = [
+                    p for p in fresh_this_turn
+                    if (p.get("kind") or "corpus") == "corpus" and _is_uuid(p.get("id"))
+                ]
+                if cacheable:
+                    await upsert_session_chunk_memory(session_id, chunk_memory_turn, cacheable)
+
+        # Rebuild context_markdown with a stable [REF n] tag per part, numbered in the
+        # exact order `_build_citations` below iterates `parent_documents` — this is what
+        # lets the model name a specific REF in its hidden citation block (see
+        # CITATION_QUOTE_INSTRUCTION) and have it resolve unambiguously back to a
+        # part_id, instead of the model guessing at titles the frontend then can't match.
+        if not is_conversational and rag_result.get("parent_documents"):
+            rag_result["context_markdown"] = "\n\n---\n\n".join(
+                f"[REF {i + 1}] Document: {p.get('root_title') or p.get('title') or ''}\n"
+                f"Part: {p.get('title') or ''}\n\n{p.get('full_markdown') or ''}"
+                for i, p in enumerate(rag_result["parent_documents"])
+            )
 
         # ── 4. Verify legacy inline attachments ─────────────
         # document_ids were resolved and ownership-checked in §1b (the router needs them).
@@ -847,6 +1133,10 @@ async def ask_advoai(
                     ] or None
                 user_message_id = await insert_message(
                     session_id, "user", request.question, attachments=attachment_meta)
+                # Backfill which message this turn's memory upsert (§3.2, which ran
+                # before this message existed) belongs to — see mark_chunk_memory_turn_message.
+                if chunk_memory_turn is not None:
+                    await mark_chunk_memory_turn_message(session_id, chunk_memory_turn, user_message_id)
             except Exception as se:
                 logger.warning(f"Pre-save user message failed (non-fatal): {se}")
 
@@ -865,6 +1155,7 @@ async def ask_advoai(
                 is_conversational=is_conversational,
                 attachments=legacy_attachments,
                 document_ids=document_ids,
+                memory_markdown=memory_markdown,
             )
             llm_time_ms = int((time.monotonic() - start_llm) * 1000)
             logger.info(f"✅ Main LLM ({client.main_model}) generation completed in {llm_time_ms}ms")
@@ -926,6 +1217,14 @@ async def ask_advoai(
                     "describe what you need and I'll draft it."
                 )
 
+        # ── 5b-3. Pull the model's hidden per-citation quotes out of its raw answer ──
+        # Must run before the tool-call branch's own note ever reaches the user, but
+        # after it, since a generated `chat_note` has no citation block of its own and
+        # extracting from it would just no-op (num_refs check still guards this safely
+        # either way). See CITATION BLOCK rule in prompts.py for the wire format.
+        num_refs = len(rag_result.get("parent_documents", [])) if not is_conversational else 0
+        llm_result["answer"], ref_quotes = _extract_citation_quotes(llm_result["answer"], num_refs)
+
         # ── 5c. Save assistant reply & run history maintenance ─
         if session_id:
             try:
@@ -933,7 +1232,7 @@ async def ask_advoai(
                 # written, so a cross-device reload silently lost every citation.
                 await insert_message(
                     session_id, "assistant", llm_result["answer"],
-                    sources=safe_citations_for_storage(rag_result, is_conversational),
+                    sources=safe_citations_for_storage(rag_result, is_conversational, ref_quotes, fresh_ids),
                     attachments=[generated_attachment] if generated_attachment else None,
                 )
 
@@ -968,7 +1267,7 @@ async def ask_advoai(
         # single chip showing whichever row Postgres happened to return first — so the
         # panel often displayed a section the answer never used, and the other two
         # genuinely-cited passages were dropped silently.
-        safe_citations = _build_citations(rag_result, is_conversational)
+        safe_citations = _build_citations(rag_result, is_conversational, ref_quotes, fresh_ids)
 
         return {
             "answer": llm_result["answer"],

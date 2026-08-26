@@ -16,6 +16,11 @@ from app.database.queries import (
     rename_session, toggle_pin_session, delete_session,
     get_session_messages, documents_not_owned_by, import_guest_session
 )
+# Nothing is ever deleted from chat_messages (see CLAUDE.md rules) — the UI's own
+# history fetch must not silently cap below that promise. Shares the same ceiling
+# chat.py uses for its own "replay everything unsummarized" fetch (Batch 3b), so the
+# two never disagree about what "everything" means for one session.
+from app.routes.chat import MESSAGE_FETCH_CEILING
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -92,7 +97,7 @@ async def get_messages(session_id: str, user=Depends(require_auth)):
     if session["user_id"] != user["id"]:
         raise HTTPException(status_code=403, detail="Access denied.")
     
-    messages = await get_session_messages(session_id, limit=500)
+    messages = await get_session_messages(session_id, limit=MESSAGE_FETCH_CEILING)
     return {"messages": messages}
 
 

@@ -17,12 +17,14 @@ client = TestClient(app)
 @patch('app.routes.chat.get_llm_client', new_callable=AsyncMock)
 @patch('app.routes.chat.create_session', new_callable=AsyncMock)
 @patch('app.routes.chat.get_session_messages', new_callable=AsyncMock)
+@patch('app.routes.chat.get_session_chunk_memory', new_callable=AsyncMock)
 @patch('app.database.queries.get_setting', new_callable=AsyncMock)
 @patch('app.routes.chat.log_router_analytics', new_callable=AsyncMock)
 @patch('app.routes.chat._run_generate_contract_tool', new_callable=AsyncMock)
 def test_document_request_executes_tool_call_and_returns_file(
-    mock_run_tool, mock_log, mock_get_setting, mock_get_messages, mock_create_session, mock_get_llm,
+    mock_run_tool, mock_log, mock_get_setting, mock_get_chunk_memory, mock_get_messages, mock_create_session, mock_get_llm,
 ):
+    mock_get_chunk_memory.return_value = []
     mock_create_session.return_value = {"id": "session_new", "user_id": "test_user_id"}
     mock_get_messages.return_value = []
 
@@ -63,12 +65,14 @@ def test_document_request_executes_tool_call_and_returns_file(
 @patch('app.routes.chat.get_llm_client', new_callable=AsyncMock)
 @patch('app.routes.chat.create_session', new_callable=AsyncMock)
 @patch('app.routes.chat.get_session_messages', new_callable=AsyncMock)
+@patch('app.routes.chat.get_session_chunk_memory', new_callable=AsyncMock)
 @patch('app.database.queries.get_setting', new_callable=AsyncMock)
 @patch('app.routes.chat.log_router_analytics', new_callable=AsyncMock)
 @patch('app.routes.chat._run_generate_contract_tool', new_callable=AsyncMock)
 def test_document_request_tool_failure_degrades_gracefully(
-    mock_run_tool, mock_log, mock_get_setting, mock_get_messages, mock_create_session, mock_get_llm,
+    mock_run_tool, mock_log, mock_get_setting, mock_get_chunk_memory, mock_get_messages, mock_create_session, mock_get_llm,
 ):
+    mock_get_chunk_memory.return_value = []
     mock_create_session.return_value = {"id": "session_new", "user_id": "test_user_id"}
     mock_get_messages.return_value = []
 

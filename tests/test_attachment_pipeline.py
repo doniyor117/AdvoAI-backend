@@ -135,6 +135,30 @@ async def test_route_query_clamps_out_of_range_top_k(mock_mgr):
     assert routed["ideal_top_k"] == 10
 
 
+# ── needs_web (Batch 4) must default safely, never silently opt in ───────
+
+@pytest.mark.asyncio
+@patch('app.services.llm_client.api_key_manager')
+async def test_route_query_extracts_needs_web_true(mock_mgr):
+    _stub_router(mock_mgr, '{"intent": "legal_rag", "search_query": "x", "needs_web": true}')
+
+    client = GeminiClient(main_model="gemini-3.1", router_model="gemma-4")
+    routed = await client.route_query("What's the current VAT rate?")
+
+    assert routed["needs_web"] is True
+
+
+@pytest.mark.asyncio
+@patch('app.services.llm_client.api_key_manager')
+async def test_route_query_needs_web_defaults_false_when_absent(mock_mgr):
+    _stub_router(mock_mgr, '{"intent": "legal_rag", "search_query": "x"}')
+
+    client = GeminiClient(main_model="gemini-3.1", router_model="gemma-4")
+    routed = await client.route_query("q")
+
+    assert routed["needs_web"] is False
+
+
 # ── Empty LLM responses must be typed, not AttributeError ────────────────
 # `response.text.strip()` raised "'NoneType' object has no attribute 'strip'"
 # whenever the model returned no candidate, surfacing as an opaque 500.

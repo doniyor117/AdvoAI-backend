@@ -372,6 +372,8 @@ def _user_row(row) -> Dict[str, Any]:
         "is_active": row["is_active"],
         "is_banned": row.get("is_banned", False),
         "allow_data_collection": row.get("allow_data_collection", True),
+        # Batch 4: the user's veto over router-decided web search — see schema V10.
+        "web_search_enabled": row.get("web_search_enabled", True),
         "terms_accepted_at": row.get("terms_accepted_at"),
         "created_at": row["created_at"],
         "last_login_at": row.get("last_login_at"),
@@ -392,7 +394,7 @@ async def create_user(
         INSERT INTO users (email, password_hash, full_name, auth_provider, google_id, email_verified, allow_data_collection, terms_accepted_at)
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
         RETURNING id, email, password_hash, full_name, role, auth_provider,
-                  google_id, email_verified, is_active, is_banned, allow_data_collection, terms_accepted_at, created_at, last_login_at;
+                  google_id, email_verified, is_active, is_banned, allow_data_collection, web_search_enabled, terms_accepted_at, created_at, last_login_at;
     """
     async with get_connection() as cur:
         await cur.execute(sql, (email, password_hash, full_name, auth_provider, google_id, email_verified, allow_data_collection, terms_accepted_at))
@@ -403,7 +405,7 @@ async def create_user(
 async def get_user_by_email(email: str) -> Optional[Dict[str, Any]]:
     sql = """
         SELECT id, email, password_hash, full_name, role, auth_provider,
-               google_id, email_verified, is_active, is_banned, allow_data_collection, terms_accepted_at, created_at, last_login_at
+               google_id, email_verified, is_active, is_banned, allow_data_collection, web_search_enabled, terms_accepted_at, created_at, last_login_at
         FROM users WHERE email = %s;
     """
     async with get_connection() as cur:
@@ -415,7 +417,7 @@ async def get_user_by_email(email: str) -> Optional[Dict[str, Any]]:
 async def get_user_by_id(user_id: str) -> Optional[Dict[str, Any]]:
     sql = """
         SELECT id, email, password_hash, full_name, role, auth_provider,
-               google_id, email_verified, is_active, is_banned, allow_data_collection, terms_accepted_at, created_at, last_login_at
+               google_id, email_verified, is_active, is_banned, allow_data_collection, web_search_enabled, terms_accepted_at, created_at, last_login_at
         FROM users WHERE id = %s::uuid;
     """
     async with get_connection() as cur:
@@ -428,7 +430,7 @@ async def get_user_by_google_id(google_id: str) -> Optional[Dict[str, Any]]:
     """Retrieves a user by their Google ID."""
     sql = """
         SELECT id, email, password_hash, full_name, role, auth_provider,
-               google_id, email_verified, is_active, is_banned, allow_data_collection, terms_accepted_at, created_at, last_login_at
+               google_id, email_verified, is_active, is_banned, allow_data_collection, web_search_enabled, terms_accepted_at, created_at, last_login_at
         FROM users WHERE google_id = %s;
     """
     async with get_connection() as cur:
@@ -516,6 +518,17 @@ async def update_user_profile(user_id: str, full_name: str) -> None:
         await cur.execute("UPDATE users SET full_name = %s WHERE id = %s::uuid;", (full_name, user_id))
 
 
+async def update_web_search_preference(user_id: str, enabled: bool) -> None:
+    """The user's veto over router-decided web search (Batch 4) — persisted per
+    account so it follows them across devices, replacing the old localStorage-only
+    toggle. See schema V10 / CLAUDE.md."""
+    async with get_connection() as cur:
+        await cur.execute(
+            "UPDATE users SET web_search_enabled = %s WHERE id = %s::uuid;",
+            (enabled, user_id),
+        )
+
+
 # ── Chat Session & Messages Queries ─────────────────────────
 
 def _session_row(row) -> Dict[str, Any]:
@@ -527,6 +540,8 @@ def _session_row(row) -> Dict[str, Any]:
         "is_pinned": row["is_pinned"],
         "created_at": row["created_at"].isoformat() if row["created_at"] else None,
         "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
+        # See schema_unified.sql V9 / Batch 3b autocompaction.
+        "summarized_through_message_id": str(row["summarized_through_message_id"]) if row.get("summarized_through_message_id") else None,
     }
 
 
@@ -534,7 +549,7 @@ async def create_session(user_id: str, title: str = "New Chat") -> Optional[Dict
     sql = """
         INSERT INTO chat_sessions (user_id, title)
         VALUES (%s::uuid, %s)
-        RETURNING id, user_id, title, session_summary, is_pinned, created_at, updated_at;
+        RETURNING id, user_id, title, session_summary, is_pinned, created_at, updated_at, summarized_through_message_id;
     """
     async with get_connection() as cur:
         await cur.execute(sql, (user_id, title))
@@ -544,7 +559,7 @@ async def create_session(user_id: str, title: str = "New Chat") -> Optional[Dict
 
 async def get_user_sessions(user_id: str) -> List[Dict[str, Any]]:
     sql = """
-        SELECT id, user_id, title, session_summary, is_pinned, created_at, updated_at
+        SELECT id, user_id, title, session_summary, is_pinned, created_at, updated_at, summarized_through_message_id
         FROM chat_sessions
         WHERE user_id = %s::uuid
         ORDER BY is_pinned DESC, updated_at DESC;
@@ -557,7 +572,7 @@ async def get_user_sessions(user_id: str) -> List[Dict[str, Any]]:
 
 async def get_session_by_id(session_id: str) -> Optional[Dict[str, Any]]:
     sql = """
-        SELECT id, user_id, title, session_summary, is_pinned, created_at, updated_at
+        SELECT id, user_id, title, session_summary, is_pinned, created_at, updated_at, summarized_through_message_id
         FROM chat_sessions WHERE id = %s::uuid;
     """
     async with get_connection() as cur:
@@ -570,6 +585,15 @@ async def update_session_summary(session_id: str, summary: str) -> None:
     sql = "UPDATE chat_sessions SET session_summary = %s, updated_at = NOW() WHERE id = %s::uuid;"
     async with get_connection() as cur:
         await cur.execute(sql, (summary, session_id))
+
+
+async def update_summarized_through(session_id: str, message_id: str) -> None:
+    """Marks `message_id` as the newest message already folded into `session_summary`
+    — everything up to and including it is skipped on the next compaction pass, and
+    excluded from the per-turn LLM replay (see chat.py). See schema_unified.sql V9."""
+    sql = "UPDATE chat_sessions SET summarized_through_message_id = %s::uuid WHERE id = %s::uuid;"
+    async with get_connection() as cur:
+        await cur.execute(sql, (message_id, session_id))
 
 
 async def rename_session(session_id: str, title: str) -> None:
@@ -632,7 +656,7 @@ async def import_guest_session(
     session_sql = """
         INSERT INTO chat_sessions (user_id, title)
         VALUES (%(user_id)s::uuid, %(title)s)
-        RETURNING id, user_id, title, session_summary, is_pinned, created_at, updated_at;
+        RETURNING id, user_id, title, session_summary, is_pinned, created_at, updated_at, summarized_through_message_id;
     """
     message_sql = """
         INSERT INTO chat_messages (session_id, role, content, attachments, sources)
@@ -705,39 +729,143 @@ async def delete_message(message_id: str) -> None:
         await cur.execute("DELETE FROM chat_messages WHERE id = %s::uuid;", (message_id,))
 
 
-async def delete_oldest_message(session_id: str) -> Optional[Dict[str, Any]]:
-    """Deletes and returns the oldest message in the session, useful for archiving shift."""
+# ── Session Chunk Memory ───────────────────────────────────────
+# See schema_unified.sql V7 for the design rationale (content, not just ids;
+# turn-counter-based window, not wall-clock).
+
+CHUNK_MEMORY_WINDOW = 3
+
+
+async def get_session_chunk_memory(session_id: str) -> List[Dict[str, Any]]:
+    """This session's current chunk memory, oldest-used first, shaped exactly like a
+    `parent_documents` entry (id/root_title/title/full_markdown/part_index/
+    source_doc_id/source_url/kind) so it drops into the same citation/context-render
+    path a freshly retrieved part goes through. Callers inject the whole returned
+    window as context — nothing here is optional/partial."""
     sql = """
-        DELETE FROM chat_messages 
-        WHERE id = (
-            SELECT id FROM chat_messages 
-            WHERE session_id = %s::uuid 
-            ORDER BY created_at ASC 
-            LIMIT 1
-        )
-        RETURNING id, role, content, attachments, created_at;
+        SELECT part_id, source_doc_id, root_title, part_title, part_index, source_url, kind, text
+        FROM session_chunk_memory
+        WHERE session_id = %s::uuid
+        ORDER BY last_used_turn ASC;
+    """
+    async with get_connection() as cur:
+        await cur.execute(sql, (session_id,))
+        rows = cur.fetchall()
+    return [
+        {
+            "id": str(row["part_id"]),
+            "source_doc_id": row.get("source_doc_id"),
+            "root_title": row.get("root_title"),
+            "title": row.get("part_title"),
+            "part_index": row.get("part_index"),
+            "source_url": row.get("source_url"),
+            "kind": row.get("kind") or "corpus",
+            "full_markdown": row["text"],
+        }
+        for row in rows
+    ]
+
+
+async def bump_chunk_memory_turn(session_id: str) -> int:
+    """Advances this session's chunk-memory turn counter by one and returns the new
+    value. Call once per fresh-retrieval turn, before upserting/pruning memory —
+    every row's window position is measured against this, not wall-clock time."""
+    sql = """
+        UPDATE chat_sessions SET chunk_memory_turn = chunk_memory_turn + 1
+        WHERE id = %s::uuid
+        RETURNING chunk_memory_turn;
     """
     async with get_connection() as cur:
         await cur.execute(sql, (session_id,))
         row = cur.fetchone()
+    return int(row["chunk_memory_turn"]) if row else 0
 
-    if row:
-        import json
-        att = row.get("attachments")
-        if isinstance(att, str):
-            try:
-                att = json.loads(att)
-            except Exception:
-                att = None
-        return {
-            "id": str(row["id"]),
-            "role": row["role"],
-            "content": row["content"],
-            # Returned so the archive summariser can record that a document existed.
-            # Without this, folding a message into the summary erased every trace of it.
-            "attachments": att or None,
+
+async def upsert_session_chunk_memory(session_id: str, turn: int, parts: List[Dict[str, Any]]) -> None:
+    """Inserts newly-fetched parts into memory and refreshes `last_used_turn` for any
+    part this turn's search re-matched (the LRU refresh — a chunk that stays relevant
+    across a long conversation doesn't age out mid-topic). `parts` items are
+    `parent_documents`-shaped (id, root_title, title, full_markdown, part_index,
+    source_doc_id, source_url, kind)."""
+    if not parts:
+        return
+    sql = """
+        INSERT INTO session_chunk_memory
+            (session_id, part_id, source_doc_id, root_title, part_title, part_index, source_url, kind, text, last_used_turn, last_used_at)
+        VALUES
+            (%(session_id)s::uuid, %(part_id)s::uuid, %(source_doc_id)s, %(root_title)s, %(part_title)s, %(part_index)s, %(source_url)s, %(kind)s, %(text)s, %(turn)s, NOW())
+        ON CONFLICT (session_id, part_id) DO UPDATE
+        SET last_used_turn = EXCLUDED.last_used_turn, last_used_at = EXCLUDED.last_used_at;
+    """
+    params = [
+        {
+            "session_id": session_id,
+            "part_id": p["id"],
+            "source_doc_id": p.get("source_doc_id"),
+            "root_title": p.get("root_title"),
+            "part_title": p.get("title"),
+            "part_index": p.get("part_index"),
+            "source_url": p.get("source_url"),
+            "kind": p.get("kind") or "corpus",
+            "text": p.get("full_markdown") or "",
+            "turn": turn,
         }
-    return None
+        for p in parts
+    ]
+    async with get_connection() as cur:
+        await cur.executemany(sql, params)
+
+
+async def mark_chunk_memory_turn_message(session_id: str, turn: int, message_id: str) -> None:
+    """Backfills `message_id` on this turn's memory rows once the user's chat_messages
+    row exists (it's pre-saved slightly after the memory upsert — see chat.py). Used
+    by Batch 3b to anchor autocompaction's verbatim boundary on the oldest still-
+    resident chunk's actual message, not a raw message count."""
+    sql = """
+        UPDATE session_chunk_memory SET message_id = %s::uuid
+        WHERE session_id = %s::uuid AND last_used_turn = %s AND message_id IS NULL;
+    """
+    async with get_connection() as cur:
+        await cur.execute(sql, (message_id, session_id, turn))
+
+
+async def get_oldest_chunk_memory_message_id(session_id: str) -> Optional[str]:
+    """The message_id of the oldest chunk currently in this session's memory window
+    — the anchor Batch 3b's compaction preserves 5 messages before, verbatim."""
+    sql = """
+        SELECT message_id FROM session_chunk_memory
+        WHERE session_id = %s::uuid AND message_id IS NOT NULL
+        ORDER BY last_used_turn ASC LIMIT 1;
+    """
+    async with get_connection() as cur:
+        await cur.execute(sql, (session_id,))
+        row = cur.fetchone()
+    return str(row["message_id"]) if row and row.get("message_id") else None
+
+
+async def prune_session_chunk_memory(session_id: str, current_turn: int, window: int = CHUNK_MEMORY_WINDOW) -> None:
+    """Drops any memory row whose last use (fresh fetch OR re-match) falls outside
+    the trailing `window` turns. Call after upsert_session_chunk_memory so a part
+    re-matched THIS turn survives its own prune."""
+    sql = """
+        DELETE FROM session_chunk_memory
+        WHERE session_id = %s::uuid AND (%s::integer - last_used_turn) >= %s;
+    """
+    async with get_connection() as cur:
+        await cur.execute(sql, (session_id, current_turn, window))
+
+
+async def sweep_orphaned_chunk_memory() -> None:
+    """Removes memory rows whose part no longer exists (the document was deleted or
+    re-ingested under a new part id). Cheap at this table's size; called from
+    delete_document since that's the one path that can orphan rows outright — normal
+    LRU eviction otherwise ages out re-ingest staleness on its own."""
+    sql = """
+        DELETE FROM session_chunk_memory
+        WHERE part_id NOT IN (SELECT id FROM document_parts);
+    """
+    async with get_connection() as cur:
+        await cur.execute(sql)
 
 
 # ── Uploaded Document Store ───────────────────────────────────
@@ -1264,6 +1392,9 @@ async def update_document_metadata(doc_id: str, title: str, category: str, act_t
 async def delete_document(doc_id: str) -> None:
     async with get_connection() as cur:
         await cur.execute("DELETE FROM documents WHERE id = %s::uuid;", (doc_id,))
+    # The delete cascades to document_parts; sweep any session_chunk_memory rows
+    # that pointed at those now-gone parts (see schema_unified.sql V7).
+    await sweep_orphaned_chunk_memory()
 
 
 # ── User Moderation Queries ──────────────────────────────────

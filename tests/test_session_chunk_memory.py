@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 from app.main import app
 from app.middleware import require_rate_limit
 from app.routes.chat import _is_uuid
+from tests.sse_helper import parse_sse
 
 
 def override_require_rate_limit():
@@ -69,7 +70,7 @@ def test_web_search_results_are_not_upserted_into_chunk_memory(
     )
 
     assert response.status_code == 200
-    data = response.json()
+    data = parse_sse(response.text)
     assert any(c["id"] == "web-exa-1" for c in data["citations"])
     mock_upsert_memory.assert_not_awaited()
 
@@ -129,7 +130,7 @@ def test_fresh_retrieval_merges_memory_and_upserts_only_new_parts(
     )
 
     assert response.status_code == 200
-    data = response.json()
+    data = parse_sse(response.text)
 
     OLD_ID = "00000000-0000-0000-0000-000000000001"
     NEW_ID = "00000000-0000-0000-0000-000000000002"
@@ -197,7 +198,7 @@ def test_conversational_turn_reads_memory_without_bumping_or_pruning(
     )
 
     assert response.status_code == 200
-    data = response.json()
+    data = parse_sse(response.text)
     assert data["citations"] == []
 
     mock_bump_turn.assert_not_awaited()

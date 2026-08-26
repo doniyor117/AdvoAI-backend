@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.middleware import require_rate_limit
+from tests.sse_helper import parse_sse
 
 
 def override_require_rate_limit():
@@ -55,7 +56,7 @@ def test_document_request_executes_tool_call_and_returns_file(
     )
 
     assert response.status_code == 200
-    data = response.json()
+    data = parse_sse(response.text)
     assert data["answer"] == "Here is your NDA draft."
     assert data["intent"] == "document_request"
     assert data["attachments"] == [mock_run_tool.return_value["attachment"]]
@@ -94,6 +95,6 @@ def test_document_request_tool_failure_degrades_gracefully(
     )
 
     assert response.status_code == 200
-    data = response.json()
+    data = parse_sse(response.text)
     assert data["attachments"] == []
     assert "couldn't generate" in data["answer"].lower()

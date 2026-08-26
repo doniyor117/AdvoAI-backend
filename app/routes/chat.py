@@ -17,7 +17,7 @@ import uuid
 from typing import Optional, Dict, Any, List
 
 from fastapi import APIRouter, HTTPException, Depends, Request, BackgroundTasks, UploadFile, File
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
 
@@ -139,6 +139,34 @@ def _resolve_mime(content_type: str, filename: str) -> str:
         return base
     ext = os.path.splitext(filename or "")[1].lower()
     return _EXTENSION_MIMES.get(ext, base)
+
+
+def _sse(event: str, data: Dict[str, Any]) -> bytes:
+    """Formats one Server-Sent Event. `\n\n` is the SSE frame terminator the browser's
+    EventSource/reader parser splits on — everything here is UTF-8 JSON, never raw text
+    that could itself contain a blank line and desync the frame boundary."""
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode("utf-8")
+
+
+# Answers are generated in full server-side (citation-block stripping and the hidden
+# per-citation quote parser both require the complete text — see CLAUDE.md's "Deferred
+# — Batch 5" for why true token-level streaming isn't safe here) and then replayed to
+# the client as word-chunk `delta` events, purely for the incremental-reveal UX. Small
+# enough that a fast answer still reads as "typed", large enough not to spam the
+# connection on a long one.
+_STREAM_WORDS_PER_CHUNK = 3
+_STREAM_CHUNK_DELAY_SECONDS = 0.02
+
+
+async def _stream_answer_text(text: str):
+    """Yields `delta` SSE events replaying `text` a few words at a time."""
+    words = text.split(" ")
+    for i in range(0, len(words), _STREAM_WORDS_PER_CHUNK):
+        chunk = " ".join(words[i:i + _STREAM_WORDS_PER_CHUNK])
+        if i + _STREAM_WORDS_PER_CHUNK < len(words):
+            chunk += " "
+        yield _sse("delta", {"text": chunk})
+        await asyncio.sleep(_STREAM_CHUNK_DELAY_SECONDS)
 
 
 async def _rollback_user_message(message_id: Optional[str]) -> None:
@@ -768,19 +796,24 @@ async def upload_file(
                 except Exception:
                     pass
 
-@router.post("/", response_model=Dict[str, Any])
+@router.post("/")
 async def ask_advoai(
     request: ChatRequest,
     background_tasks: BackgroundTasks,
     user: dict = Depends(require_rate_limit)
 ):
     """
-    Core RAG chatbot endpoint with Hybrid History.
+    Core RAG chatbot endpoint with Hybrid History. Streams the response as
+    Server-Sent Events — see `_generate_chat_stream` for the event contract.
+
+    Session resolution and attachment-ownership checks happen here, BEFORE the
+    StreamingResponse is created, so they still return a normal HTTP error status
+    (403/500). Once the stream starts the status code is locked to 200 — any
+    failure past this point becomes a terminal `error` SSE event instead, handled
+    inside `_generate_chat_stream`'s own try/except.
     """
     try:
         logger.info(f"Processing chat request: {request.question[:50]}...")
-
-        client = await get_llm_client()
 
         # ── 1. Resolve session & fetch hybrid history ───────
         session = None
@@ -817,6 +850,55 @@ async def ask_advoai(
                     status_code=403,
                     detail="One or more attached files are not available to you.",
                 )
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Chat API error during session setup")
+        raise HTTPException(status_code=500, detail="An error occurred while processing your request.")
+
+    return StreamingResponse(
+        _generate_chat_stream(
+            request, background_tasks, user, session, session_id,
+            session_summary, recent_messages, document_ids, legacy_attachments,
+        ),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            # Reverse-proxy buffering can silently defeat SSE that streams fine in
+            # local dev — this header disables it on the nginx front the HF Space
+            # deployment sits behind. See CLAUDE.md Findings.
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+async def _generate_chat_stream(
+    request: ChatRequest,
+    background_tasks: BackgroundTasks,
+    user: Optional[dict],
+    session: Optional[dict],
+    session_id: Optional[str],
+    session_summary: str,
+    recent_messages: list,
+    document_ids: list,
+    legacy_attachments: list,
+):
+    """Runs RAG retrieval + generation and yields Server-Sent Events:
+
+    - `status`    {"stage": "searching_corpus" | "searching_web" | "drafting"} —
+      sent before a slow step so the wait isn't silent; any stage may be skipped.
+    - `delta`     {"text": "..."} — the finished answer, replayed word-chunk by
+      word-chunk (see `_stream_answer_text` for why this isn't genuine token-level
+      streaming: the hidden citation-quote block and the citation list itself both
+      require the complete answer first — CLAUDE.md's "Deferred — Batch 5").
+    - `citations` {"citations": [...]} — sent once, after the answer is complete.
+    - `done`      {session_id, model_used, intent, metadata, attachments} —
+      terminal success event.
+    - `error`     {"detail": "...", "status_code": N} — terminal failure event;
+      the HTTP response itself stays 200 since headers were already sent.
+    """
+    try:
+        client = await get_llm_client()
 
         # ── 2. Intent Routing ───────────────────────────────
         # The router used to receive only "[User attached N file(s)]" — a count, never
@@ -986,6 +1068,7 @@ async def ask_advoai(
         web_parents: list = []
         if (needs_web and not is_conversational and user is not None
                 and user.get("web_search_enabled", True)):
+            yield _sse("status", {"stage": "searching_web"})
             try:
                 web_parents = await perform_web_search(search_query)
             except Exception:
@@ -998,6 +1081,7 @@ async def ask_advoai(
             # in session memory, skip re-fetching its text from document_parts — this
             # is the "don't re-load the same chunk from the DB" half of session memory;
             # the merge below is the separate "don't re-inject it twice" half.
+            yield _sse("status", {"stage": "searching_corpus"})
             rag_result = await retrieve_context(
                 question=search_query,
                 top_k=ideal_top_k,
@@ -1012,14 +1096,27 @@ async def ask_advoai(
                     and not web_parents and not memory_rows):
                 # If there are attachments, we still want the LLM to process them!
                 if not request.attachments:
-                    return {
-                        "answer": "I couldn't find any relevant legal documents in my database to answer this question. Please try rephrasing or asking about a different topic.",
-                        "sources": [],
-                        "citations": [],
+                    no_results_text = (
+                        "I couldn't find any relevant legal documents in my database to "
+                        "answer this question. Please try rephrasing or asking about a "
+                        "different topic."
+                    )
+                    async for ev in _stream_answer_text(no_results_text):
+                        yield ev
+                    yield _sse("citations", {"citations": []})
+                    yield _sse("done", {
                         "session_id": session_id,
-                        "chunks_used": 0,
+                        "model_used": None,
                         "intent": intent,
-                    }
+                        "metadata": {
+                            "context_length_chars": 0,
+                            "prompt_length_chars": 0,
+                            "chunks_used": 0,
+                            "documents_used": 0,
+                        },
+                        "attachments": [],
+                    })
+                    return
 
         # Inject web search results into the rag result
         if web_parents:
@@ -1206,6 +1303,7 @@ async def ask_advoai(
         generated_attachment = None
         tool_call = llm_result.get("tool_call")
         if tool_call and tool_call.get("name") == "generate_contract":
+            yield _sse("status", {"stage": "drafting"})
             try:
                 generated = await _run_generate_contract_tool(client, tool_call.get("args") or {}, user)
                 llm_result["answer"] = generated["chat_note"]
@@ -1269,12 +1367,12 @@ async def ask_advoai(
         # genuinely-cited passages were dropped silently.
         safe_citations = _build_citations(rag_result, is_conversational, ref_quotes, fresh_ids)
 
-        return {
-            "answer": llm_result["answer"],
-            "model_used": llm_result["model"],
-            "citations": safe_citations,
-            "attachments": [generated_attachment] if generated_attachment else [],
+        async for ev in _stream_answer_text(llm_result["answer"]):
+            yield ev
+        yield _sse("citations", {"citations": safe_citations})
+        yield _sse("done", {
             "session_id": session_id,
+            "model_used": llm_result["model"],
             "intent": intent,
             "metadata": {
                 "context_length_chars": llm_result["context_length"],
@@ -1282,19 +1380,30 @@ async def ask_advoai(
                 "chunks_used": len(rag_result.get("matched_chunks", [])),
                 "documents_used": len(rag_result.get("parent_documents", [])),
             },
-        }
+            "attachments": [generated_attachment] if generated_attachment else [],
+        })
+        return
 
-    except HTTPException:
+    except HTTPException as he:
         await _rollback_user_message(locals().get("user_message_id"))
-        raise
-    except ValueError as ve:
+        yield _sse("error", {"detail": he.detail, "status_code": he.status_code})
+        return
+    except ValueError:
         await _rollback_user_message(locals().get("user_message_id"))
         logger.exception("Configuration error")
-        raise HTTPException(status_code=500, detail="Server configuration error. Ensure API keys are set.")
+        yield _sse("error", {
+            "detail": "Server configuration error. Ensure API keys are set.",
+            "status_code": 500,
+        })
+        return
     except Exception:
         await _rollback_user_message(locals().get("user_message_id"))
         logger.exception("Chat API error")
-        raise HTTPException(status_code=500, detail="An error occurred while processing your request.")
+        yield _sse("error", {
+            "detail": "An error occurred while processing your request.",
+            "status_code": 500,
+        })
+        return
 
 
 @router.get("/file/{s3_key:path}/raw")

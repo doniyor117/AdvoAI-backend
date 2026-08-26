@@ -694,11 +694,13 @@ def _maybe_json(value: Any) -> Any:
 
 
 async def get_session_messages(session_id: str, limit: int = 10) -> List[Dict[str, Any]]:
-    """Fetches the last N messages for a session, ordered chronologically."""
+    """Fetches the last N ACTIVE messages for a session, ordered chronologically.
+    `is_active = false` rows are superseded variants (Redo/Edit, V11) — still in the
+    DB forever (nothing is ever deleted), just not part of what renders or replays."""
     sql = """
-        SELECT id, role, content, attachments, sources, created_at
+        SELECT id, role, content, attachments, sources, created_at, regenerated_from_id
         FROM chat_messages
-        WHERE session_id = %s::uuid
+        WHERE session_id = %s::uuid AND is_active = true
         ORDER BY created_at DESC
         LIMIT %s;
     """
@@ -717,7 +719,11 @@ async def get_session_messages(session_id: str, limit: int = 10) -> List[Dict[st
             # Returned so citations and comparison payloads survive a reload; the
             # column existed but was never selected, so they were lost cross-device.
             "sources": _maybe_json(row.get("sources")) or None,
-            "created_at": row["created_at"].isoformat()
+            "created_at": row["created_at"].isoformat(),
+            # Root of this message's variant chain — NULL for a message that has
+            # never been redone/edited. The frontend uses "has variants?" (a second,
+            # lazy per-message lookup) to decide whether to show the ◀▶ switcher.
+            "root_id": str(row["regenerated_from_id"]) if row.get("regenerated_from_id") else str(row["id"]),
         })
     return result
 
@@ -727,6 +733,250 @@ async def delete_message(message_id: str) -> None:
     generation fails, so retrying does not leave a duplicate orphan in the chat."""
     async with get_connection() as cur:
         await cur.execute("DELETE FROM chat_messages WHERE id = %s::uuid;", (message_id,))
+
+
+# ── Message variants (Redo / Edit-message) — see schema_unified.sql V11 ─────
+# `regenerated_from_id` always points at the ROOT of a variant chain, never to an
+# intermediate variant, so every lookup here is a flat WHERE, never a recursive walk.
+
+async def get_chunk_memory_turn(session_id: str) -> int:
+    """Reads the session's current chunk-memory turn WITHOUT advancing it — used by
+    /regenerate and /edit, which re-run retrieval for what is conceptually the SAME
+    turn as the message being redone, and must not age the 3-turn memory window by
+    bumping a second time (see CLAUDE.md governing constraints)."""
+    sql = "SELECT chunk_memory_turn FROM chat_sessions WHERE id = %s::uuid;"
+    async with get_connection() as cur:
+        await cur.execute(sql, (session_id,))
+        row = cur.fetchone()
+    return int(row["chunk_memory_turn"]) if row else 0
+
+
+async def get_message_by_id(message_id: str) -> Optional[Dict[str, Any]]:
+    sql = """
+        SELECT id, session_id, role, content, attachments, sources, created_at,
+               regenerated_from_id, is_active
+        FROM chat_messages WHERE id = %s::uuid;
+    """
+    async with get_connection() as cur:
+        await cur.execute(sql, (message_id,))
+        row = cur.fetchone()
+    if not row:
+        return None
+    return {
+        "id": str(row["id"]),
+        "session_id": str(row["session_id"]),
+        "role": row["role"],
+        "content": row["content"],
+        "attachments": _maybe_json(row.get("attachments")) or None,
+        "sources": _maybe_json(row.get("sources")) or None,
+        "created_at": row["created_at"].isoformat(),
+        "root_id": str(row["regenerated_from_id"]) if row.get("regenerated_from_id") else str(row["id"]),
+        "is_active": bool(row["is_active"]),
+    }
+
+
+async def get_message_variants(root_id: str) -> List[Dict[str, Any]]:
+    """Every variant in this message's chain (the root itself plus any redo/edit
+    siblings), oldest first — exactly one flat query since `regenerated_from_id`
+    always points at the root, never chains through an intermediate variant."""
+    sql = """
+        SELECT id, role, content, attachments, sources, created_at, is_active
+        FROM chat_messages
+        WHERE id = %s::uuid OR regenerated_from_id = %s::uuid
+        ORDER BY created_at ASC;
+    """
+    async with get_connection() as cur:
+        await cur.execute(sql, (root_id, root_id))
+        rows = cur.fetchall()
+    return [
+        {
+            "id": str(row["id"]),
+            "role": row["role"],
+            "content": row["content"],
+            "attachments": _maybe_json(row.get("attachments")) or None,
+            "sources": _maybe_json(row.get("sources")) or None,
+            "created_at": row["created_at"].isoformat(),
+            "is_active": bool(row["is_active"]),
+        }
+        for row in rows
+    ]
+
+
+async def insert_message_variant(
+    root_id: str, session_id: str, role: str, content: str,
+    attachments: list = None, sources: Any = None,
+) -> str:
+    """Inserts a new variant into an existing chain and activates it, deactivating
+    every other row in the chain (root included) — one transaction, so a reader can
+    never observe two simultaneously-active variants. Nothing is ever deleted: the
+    superseded row stays in the DB, just `is_active = false`."""
+    attachments_json = json.dumps(attachments) if attachments else None
+    sources_json = json.dumps(sources) if sources else None
+    deactivate_sql = """
+        UPDATE chat_messages SET is_active = false
+        WHERE id = %(root_id)s::uuid OR regenerated_from_id = %(root_id)s::uuid;
+    """
+    insert_sql = """
+        INSERT INTO chat_messages (session_id, role, content, attachments, sources, regenerated_from_id, is_active)
+        VALUES (%(session_id)s::uuid, %(role)s, %(content)s, %(attachments)s::jsonb, %(sources)s::jsonb, %(root_id)s::uuid, true)
+        RETURNING id;
+    """
+    async with get_transaction() as cur:
+        await cur.execute(deactivate_sql, {"root_id": root_id})
+        await cur.execute(insert_sql, {
+            "session_id": session_id, "role": role, "content": content,
+            "attachments": attachments_json, "sources": sources_json, "root_id": root_id,
+        })
+        row = cur.fetchone()
+        await cur.execute("UPDATE chat_sessions SET updated_at = NOW() WHERE id = %s::uuid;", (session_id,))
+    return str(row["id"])
+
+
+async def remap_chunk_memory_message(session_id: str, old_message_id: str, new_message_id: str) -> None:
+    """Editing the latest user message deactivates its row and inserts a new variant
+    with a new id — this repoints any session_chunk_memory rows that anchored their
+    turn to the OLD (now-inactive) user message id at the NEW active one, so the
+    autocompaction anchor (get_oldest_chunk_memory_message_id) keeps resolving
+    against a message that actually renders, instead of silently losing the anchor."""
+    sql = "UPDATE session_chunk_memory SET message_id = %s::uuid WHERE session_id = %s::uuid AND message_id = %s::uuid;"
+    async with get_connection() as cur:
+        await cur.execute(sql, (new_message_id, session_id, old_message_id))
+
+
+async def set_active_variant(root_id: str, message_id: str) -> None:
+    """Flips which variant in a chain is active — no generation, just the ◀▶ switcher."""
+    async with get_transaction() as cur:
+        await cur.execute(
+            "UPDATE chat_messages SET is_active = false WHERE id = %(root_id)s::uuid OR regenerated_from_id = %(root_id)s::uuid;",
+            {"root_id": root_id},
+        )
+        await cur.execute(
+            "UPDATE chat_messages SET is_active = true WHERE id = %s::uuid;",
+            (message_id,),
+        )
+
+
+# ── Report legal issue (V12) ────────────────────────────────────────────────
+
+async def insert_message_report(message_id: str, session_id: str, user_id: str, reason: Optional[str]) -> str:
+    sql = """
+        INSERT INTO message_reports (message_id, session_id, user_id, reason)
+        VALUES (%s::uuid, %s::uuid, %s::uuid, %s)
+        RETURNING id;
+    """
+    async with get_connection() as cur:
+        await cur.execute(sql, (message_id, session_id, user_id, reason))
+        row = cur.fetchone()
+    return str(row["id"])
+
+
+# ── Share chat (V13) ────────────────────────────────────────────────────────
+
+async def set_session_share(session_id: str, token: str, shared_through_message_id: str) -> None:
+    sql = """
+        UPDATE chat_sessions
+        SET share_token = COALESCE(share_token, %(token)s), shared_through_message_id = %(message_id)s::uuid
+        WHERE id = %(session_id)s::uuid;
+    """
+    async with get_connection() as cur:
+        await cur.execute(sql, {"token": token, "message_id": shared_through_message_id, "session_id": session_id})
+
+
+async def clear_session_share(session_id: str) -> None:
+    """'Keep private' — a real revoke: the old share URL 404s from this point on."""
+    sql = """
+        UPDATE chat_sessions SET share_token = NULL, shared_through_message_id = NULL
+        WHERE id = %s::uuid;
+    """
+    async with get_connection() as cur:
+        await cur.execute(sql, (session_id,))
+
+
+async def get_session_share_token(session_id: str) -> Optional[str]:
+    sql = "SELECT share_token FROM chat_sessions WHERE id = %s::uuid;"
+    async with get_connection() as cur:
+        await cur.execute(sql, (session_id,))
+        row = cur.fetchone()
+    return row["share_token"] if row else None
+
+
+async def get_session_by_share_token(token: str) -> Optional[Dict[str, Any]]:
+    sql = """
+        SELECT id, user_id, title, session_summary, is_pinned, created_at, updated_at,
+               summarized_through_message_id, share_token, shared_through_message_id
+        FROM chat_sessions WHERE share_token = %s;
+    """
+    async with get_connection() as cur:
+        await cur.execute(sql, (token,))
+        row = cur.fetchone()
+    if not row:
+        return None
+    session = _session_row(row)
+    session["share_token"] = row["share_token"]
+    session["shared_through_message_id"] = str(row["shared_through_message_id"]) if row.get("shared_through_message_id") else None
+    return session
+
+
+async def get_session_messages_up_to(session_id: str, shared_through_message_id: str) -> List[Dict[str, Any]]:
+    """The public share view: every ACTIVE message up to and including the share
+    boundary. Bounds EXTENT (how many turns are visible), not content — a message
+    inside the range always renders whichever variant is CURRENTLY active, so an
+    edit/redo made after sharing still shows up; only turns added after the
+    boundary stay hidden."""
+    sql = """
+        SELECT id, role, content, attachments, sources, created_at
+        FROM chat_messages
+        WHERE session_id = %(session_id)s::uuid AND is_active = true
+          AND created_at <= (SELECT created_at FROM chat_messages WHERE id = %(boundary)s::uuid)
+        ORDER BY created_at ASC;
+    """
+    async with get_connection() as cur:
+        await cur.execute(sql, {"session_id": session_id, "boundary": shared_through_message_id})
+        rows = cur.fetchall()
+    return [
+        {
+            "id": str(row["id"]),
+            "role": row["role"],
+            "content": row["content"],
+            "attachments": _maybe_json(row.get("attachments")) or None,
+            "sources": _maybe_json(row.get("sources")) or None,
+            "created_at": row["created_at"].isoformat(),
+        }
+        for row in rows
+    ]
+
+
+async def get_latest_session_message(session_id: str) -> Optional[Dict[str, Any]]:
+    sql = """
+        SELECT id, created_at FROM chat_messages
+        WHERE session_id = %s::uuid AND is_active = true
+        ORDER BY created_at DESC LIMIT 1;
+    """
+    async with get_connection() as cur:
+        await cur.execute(sql, (session_id,))
+        row = cur.fetchone()
+    return {"id": str(row["id"])} if row else None
+
+
+async def attachment_belongs_to_shared_range(session_id: str, shared_through_message_id: str, s3_key: str) -> bool:
+    """Guards the public share file proxy: a valid share token must not become a
+    skeleton key for arbitrary s3_keys — only a key actually attached to a message
+    within THIS session's shared (is_active, up-to-boundary) range is servable."""
+    sql = """
+        SELECT 1 FROM chat_messages
+        WHERE session_id = %(session_id)s::uuid AND is_active = true
+          AND created_at <= (SELECT created_at FROM chat_messages WHERE id = %(boundary)s::uuid)
+          AND attachments IS NOT NULL
+          AND attachments::text LIKE %(needle)s
+        LIMIT 1;
+    """
+    async with get_connection() as cur:
+        await cur.execute(sql, {
+            "session_id": session_id, "boundary": shared_through_message_id,
+            "needle": f'%"{s3_key}"%',
+        })
+        row = cur.fetchone()
+    return row is not None
 
 
 # ── Session Chunk Memory ───────────────────────────────────────

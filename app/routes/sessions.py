@@ -5,8 +5,11 @@ CRUD operations for chat sessions, protected by authentication.
 """
 
 import logging
+import secrets
+import os
 
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from typing import Any, List, Literal, Optional
 
@@ -14,13 +17,17 @@ from app.middleware import require_auth
 from app.database.queries import (
     create_session, get_user_sessions, get_session_by_id,
     rename_session, toggle_pin_session, delete_session,
-    get_session_messages, documents_not_owned_by, import_guest_session
+    get_session_messages, documents_not_owned_by, import_guest_session,
+    get_message_by_id, get_message_variants, insert_message_variant,
+    set_active_variant, get_chunk_memory_turn, remap_chunk_memory_message,
+    set_session_share, clear_session_share, get_session_share_token,
+    get_latest_session_message,
 )
 # Nothing is ever deleted from chat_messages (see CLAUDE.md rules) — the UI's own
 # history fetch must not silently cap below that promise. Shares the same ceiling
 # chat.py uses for its own "replay everything unsummarized" fetch (Batch 3b), so the
 # two never disagree about what "everything" means for one session.
-from app.routes.chat import MESSAGE_FETCH_CEILING
+from app.routes.chat import MESSAGE_FETCH_CEILING, ChatRequest, _generate_chat_stream
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -168,3 +175,177 @@ async def import_session(request: ImportSessionRequest, user=Depends(require_aut
 
     session = await import_guest_session(user["id"], title, messages)
     return {"session": session}
+
+
+# ── Message variants: Redo (regenerate) + Edit ───────────────────────────────
+# See CLAUDE.md governing constraints — nothing is ever deleted, a redo/edit inserts
+# a new row into the same variant chain (regenerated_from_id always points at the
+# chain's ROOT) and deactivates the sibling(s), never overwrites or removes one.
+
+def _own_session_or_403(session: Optional[dict], user: dict) -> dict:
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    if session["user_id"] != user["id"]:
+        raise HTTPException(status_code=403, detail="Access denied.")
+    return session
+
+
+async def _own_message_or_404(session_id: str, message_id: str) -> dict:
+    target = await get_message_by_id(message_id)
+    if not target or target["session_id"] != session_id:
+        raise HTTPException(status_code=404, detail="Message not found in this session.")
+    return target
+
+
+@router.get("/{session_id}/messages/{message_id}/variants")
+async def list_message_variants(session_id: str, message_id: str, user=Depends(require_auth)):
+    """Lightweight lookup the frontend calls lazily to decide whether a message
+    needs the ◀▶ switcher — a plain message renders with no extra request at all."""
+    session = _own_session_or_403(await get_session_by_id(session_id), user)
+    target = await _own_message_or_404(session_id, message_id)
+    variants = await get_message_variants(target["root_id"])
+    return {"variants": variants}
+
+
+@router.patch("/{session_id}/messages/{message_id}/activate")
+async def activate_message_variant(session_id: str, message_id: str, user=Depends(require_auth)):
+    """Switches which variant in a chain is active — the ◀▶ switcher. No generation."""
+    session = _own_session_or_403(await get_session_by_id(session_id), user)
+    target = await _own_message_or_404(session_id, message_id)
+    await set_active_variant(target["root_id"], message_id)
+    return {"message_id": message_id}
+
+
+@router.post("/{session_id}/messages/{message_id}/regenerate")
+async def regenerate_message(
+    session_id: str, message_id: str, background_tasks: BackgroundTasks, user=Depends(require_auth),
+):
+    """Redo: re-answers the question that produced this assistant reply. Reuses
+    chat.py's full streaming pipeline (`_generate_chat_stream`) — same SSE contract
+    as a normal send — but feeds it the EXISTING preceding user turn instead of a
+    new one, and persists the result as a new variant of this chain instead of a
+    plain insert (see `assistant_root_id`/`existing_user_message_id` on that
+    function)."""
+    session = _own_session_or_403(await get_session_by_id(session_id), user)
+    target = await _own_message_or_404(session_id, message_id)
+    if target["role"] != "assistant":
+        raise HTTPException(status_code=400, detail="Only an assistant reply can be redone.")
+    if not target["is_active"]:
+        raise HTTPException(status_code=409, detail="Activate this variant before redoing it.")
+
+    messages = await get_session_messages(session_id, limit=MESSAGE_FETCH_CEILING)
+    idx = next((i for i, m in enumerate(messages) if m["id"] == message_id), None)
+    if idx is None or idx == 0 or messages[idx - 1]["role"] != "user":
+        raise HTTPException(status_code=400, detail="No preceding question found to redo.")
+    user_msg = messages[idx - 1]
+
+    document_ids = [a.get("document_id") for a in (user_msg.get("attachments") or []) if a.get("document_id")]
+    if document_ids:
+        forbidden = await documents_not_owned_by(document_ids, user["id"])
+        if forbidden:
+            raise HTTPException(status_code=403, detail="One or more attached files are not available to you.")
+
+    chat_request = ChatRequest(question=user_msg["content"], session_id=session_id, top_k=5)
+    fixed_chunk_turn = await get_chunk_memory_turn(session_id)
+    recent_messages = messages[:idx - 1]
+
+    return StreamingResponse(
+        _generate_chat_stream(
+            chat_request, background_tasks, user, session, session_id,
+            session.get("session_summary", ""), recent_messages, document_ids, [],
+            existing_user_message_id=user_msg["id"],
+            assistant_root_id=target["root_id"],
+            fixed_chunk_turn=fixed_chunk_turn,
+        ),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+class EditMessageRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=50_000)
+
+
+@router.post("/{session_id}/messages/{message_id}/edit")
+async def edit_message(
+    session_id: str, message_id: str, body: EditMessageRequest,
+    background_tasks: BackgroundTasks, user=Depends(require_auth),
+):
+    """Edits the user's own message text, then immediately cascades into the same
+    regenerate flow for the assistant turn that followed it — one request, one SSE
+    stream, matching the reference UI ("edit → save → watch a fresh answer stream
+    in"). Scoped to the session's single latest user message only (see CLAUDE.md /
+    the plan) — an earlier message would mean true branching, out of scope here."""
+    session = _own_session_or_403(await get_session_by_id(session_id), user)
+    target = await _own_message_or_404(session_id, message_id)
+    if target["role"] != "user":
+        raise HTTPException(status_code=400, detail="Only a user message can be edited.")
+
+    messages = await get_session_messages(session_id, limit=MESSAGE_FETCH_CEILING)
+    idx = next((i for i, m in enumerate(messages) if m["id"] == message_id), None)
+    if idx is None:
+        raise HTTPException(status_code=400, detail="Activate this variant before editing it.")
+    if any(m["role"] == "user" for m in messages[idx + 1:]):
+        raise HTTPException(status_code=400, detail="Only the most recent message can be edited.")
+    if idx == len(messages) - 1 or messages[idx + 1]["role"] != "assistant":
+        raise HTTPException(status_code=400, detail="No assistant reply to regenerate yet.")
+    following = messages[idx + 1]
+
+    document_ids = [a.get("document_id") for a in (target.get("attachments") or []) if a.get("document_id")]
+    if document_ids:
+        forbidden = await documents_not_owned_by(document_ids, user["id"])
+        if forbidden:
+            raise HTTPException(status_code=403, detail="One or more attached files are not available to you.")
+
+    new_user_id = await insert_message_variant(
+        root_id=target["root_id"], session_id=session_id, role="user",
+        content=body.text, attachments=target.get("attachments"),
+    )
+    await remap_chunk_memory_message(session_id, message_id, new_user_id)
+
+    chat_request = ChatRequest(question=body.text, session_id=session_id, top_k=5)
+    fixed_chunk_turn = await get_chunk_memory_turn(session_id)
+    recent_messages = messages[:idx]
+
+    return StreamingResponse(
+        _generate_chat_stream(
+            chat_request, background_tasks, user, session, session_id,
+            session.get("session_summary", ""), recent_messages, document_ids, [],
+            existing_user_message_id=new_user_id,
+            assistant_root_id=following["root_id"],
+            fixed_chunk_turn=fixed_chunk_turn,
+        ),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+# ── Share chat ────────────────────────────────────────────────────────────
+# See CLAUDE.md governing constraints: the public view is served from the
+# FRONTEND's own domain (a Next.js route calling the public backend endpoint below),
+# never a bare backend URL — so no CORS change is needed here.
+
+class ShareRequest(BaseModel):
+    public: bool
+
+
+@router.post("/{session_id}/share")
+async def share_session(session_id: str, body: ShareRequest, user=Depends(require_auth)):
+    """`public=true`: creates (or reuses) a share token and bumps the shared boundary
+    to the session's current latest message — "only messages up to this point" means
+    later messages the owner sends simply aren't on the existing link; re-sharing
+    just moves the boundary forward without changing the URL. `public=false` ("Keep
+    private") is a REAL revoke: the token is cleared and the old URL 404s."""
+    _own_session_or_403(await get_session_by_id(session_id), user)
+
+    if not body.public:
+        await clear_session_share(session_id)
+        return {"public": False}
+
+    latest = await get_latest_session_message(session_id)
+    if not latest:
+        raise HTTPException(status_code=400, detail="Nothing to share yet.")
+
+    token = await get_session_share_token(session_id) or secrets.token_urlsafe(24)
+    await set_session_share(session_id, token, latest["id"])
+    return {"public": True, "token": token}

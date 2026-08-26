@@ -302,4 +302,32 @@ ALTER TABLE public.chat_sessions
 -- devices.
 ALTER TABLE public.users ADD COLUMN IF NOT EXISTS web_search_enabled boolean NOT NULL DEFAULT true;
 
+-- V11: Message variant chains (Redo / Edit-message). `regenerated_from_id` always
+-- points at the ROOT message of a variant chain (never chained to an intermediate
+-- variant), so "get all variants" is one WHERE id = :root OR regenerated_from_id =
+-- :root query, never a recursive walk. Nothing is ever deleted: a redo/edit inserts
+-- a new row and flips `is_active` on the siblings instead of overwriting anything.
+ALTER TABLE public.chat_messages ADD COLUMN IF NOT EXISTS regenerated_from_id uuid REFERENCES public.chat_messages(id);
+ALTER TABLE public.chat_messages ADD COLUMN IF NOT EXISTS is_active boolean NOT NULL DEFAULT true;
+CREATE INDEX IF NOT EXISTS idx_chat_messages_regenerated_from_id ON public.chat_messages(regenerated_from_id) WHERE regenerated_from_id IS NOT NULL;
+
+-- V12: Report legal issue. Authenticated-only (see CLAUDE.md guest-gating decision),
+-- so user_id is NOT NULL — no reason to tolerate an unowned report the way
+-- uploaded_documents tolerates guest uploads.
+CREATE TABLE IF NOT EXISTS public.message_reports (
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    message_id  uuid NOT NULL REFERENCES public.chat_messages(id) ON DELETE CASCADE,
+    session_id  uuid NOT NULL REFERENCES public.chat_sessions(id) ON DELETE CASCADE,
+    user_id     uuid NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+    reason      text,
+    created_at  timestamptz DEFAULT NOW()
+);
+
+-- V13: Real "Share chat". `share_token` is a fresh random token, deliberately NOT
+-- the session's own id — revoking a share can never affect the owner's own access.
+-- `shared_through_message_id` bounds EXTENT (how many turns are visible), not
+-- content: the public view always renders whichever variant is currently active.
+ALTER TABLE public.chat_sessions ADD COLUMN IF NOT EXISTS share_token text UNIQUE;
+ALTER TABLE public.chat_sessions ADD COLUMN IF NOT EXISTS shared_through_message_id uuid REFERENCES public.chat_messages(id);
+
 COMMIT;

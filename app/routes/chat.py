@@ -30,7 +30,7 @@ from app.services.converter import (
 )
 from app.services.rate_limiter import check_upload_limit
 from app.services.storage import upload_file_to_s3, download_file_from_s3, generate_presigned_url
-from app.middleware import require_rate_limit, get_current_user
+from app.middleware import require_rate_limit, get_current_user, require_auth as require_auth_dep
 from app.database.queries import (
     get_session_by_id, update_session_summary, update_summarized_through,
     create_session, rename_session,
@@ -40,6 +40,8 @@ from app.database.queries import (
     get_session_chunk_memory, bump_chunk_memory_turn,
     upsert_session_chunk_memory, prune_session_chunk_memory, CHUNK_MEMORY_WINDOW,
     mark_chunk_memory_turn_message, get_oldest_chunk_memory_message_id,
+    insert_message_variant, get_chunk_memory_turn,
+    get_message_by_id, insert_message_report,
 )
 from app.services.converter import fetch_and_convert_url
 from app.services.web_search import perform_web_search
@@ -882,6 +884,19 @@ async def _generate_chat_stream(
     recent_messages: list,
     document_ids: list,
     legacy_attachments: list,
+    *,
+    # Set by /regenerate and /edit (sessions.py) to reuse this exact pipeline
+    # instead of duplicating it. `existing_user_message_id` skips the pre-save
+    # insert (the user turn already exists — regenerate reuses it unchanged,
+    # edit inserts its own variant before calling in). `assistant_root_id`
+    # persists the answer as a new variant of that chain instead of a plain
+    # insert. `fixed_chunk_turn` reuses the CURRENT chunk-memory turn instead of
+    # bumping it again — a redo/edit re-runs retrieval for what is conceptually
+    # the SAME turn, and a second bump would age the 3-turn memory window
+    # prematurely (see CLAUDE.md governing constraints).
+    existing_user_message_id: Optional[str] = None,
+    assistant_root_id: Optional[str] = None,
+    fixed_chunk_turn: Optional[int] = None,
 ):
     """Runs RAG retrieval + generation and yields Server-Sent Events:
 
@@ -1036,6 +1051,13 @@ async def _generate_chat_stream(
         memory_markdown = ""
         if session_id:
             if is_conversational:
+                memory_rows = await get_session_chunk_memory(session_id)
+            elif fixed_chunk_turn is not None:
+                # Redo/edit: same turn as before, not a new one — read the turn
+                # without bumping it (upserting fresh matches below still refreshes
+                # their LRU clock at this turn, which is correct; it just doesn't
+                # advance the counter a second time).
+                chunk_memory_turn = fixed_chunk_turn
                 memory_rows = await get_session_chunk_memory(session_id)
             else:
                 chunk_memory_turn = await bump_chunk_memory_turn(session_id)
@@ -1215,8 +1237,13 @@ async def _generate_chat_stream(
         # `if att.s3_key`, so when R2 was unconfigured the attachment vanished from
         # history entirely — the chat showed a file the model could never see again.
         attachment_meta = None
-        user_message_id: Optional[str] = None
-        if session_id:
+        user_message_id: Optional[str] = existing_user_message_id
+        # Only a message inserted DURING this call gets rolled back on failure — a
+        # regenerate/edit's `existing_user_message_id` was already a settled part of
+        # history before this request started (or edit's own route already committed
+        # its variant), so an /regenerate or /edit failure must never delete it.
+        newly_inserted_user_message_id: Optional[str] = None
+        if session_id and existing_user_message_id is None:
             try:
                 if request.attachments:
                     attachment_meta = [
@@ -1230,6 +1257,7 @@ async def _generate_chat_stream(
                     ] or None
                 user_message_id = await insert_message(
                     session_id, "user", request.question, attachments=attachment_meta)
+                newly_inserted_user_message_id = user_message_id
                 # Backfill which message this turn's memory upsert (§3.2, which ran
                 # before this message existed) belongs to — see mark_chunk_memory_turn_message.
                 if chunk_memory_turn is not None:
@@ -1324,15 +1352,27 @@ async def _generate_chat_stream(
         llm_result["answer"], ref_quotes = _extract_citation_quotes(llm_result["answer"], num_refs)
 
         # ── 5c. Save assistant reply & run history maintenance ─
+        new_assistant_message_id: Optional[str] = None
         if session_id:
             try:
                 # Persist citations too — the `sources` column existed but was never
                 # written, so a cross-device reload silently lost every citation.
-                await insert_message(
-                    session_id, "assistant", llm_result["answer"],
-                    sources=safe_citations_for_storage(rag_result, is_conversational, ref_quotes, fresh_ids),
-                    attachments=[generated_attachment] if generated_attachment else None,
-                )
+                sources_payload = safe_citations_for_storage(rag_result, is_conversational, ref_quotes, fresh_ids)
+                if assistant_root_id:
+                    # Redo (or edit's auto-cascade): a new variant of the existing
+                    # chain, not a plain insert — the superseded answer stays in the
+                    # DB, just deactivated (nothing is ever deleted).
+                    new_assistant_message_id = await insert_message_variant(
+                        root_id=assistant_root_id, session_id=session_id, role="assistant",
+                        content=llm_result["answer"], sources=sources_payload,
+                        attachments=[generated_attachment] if generated_attachment else None,
+                    )
+                else:
+                    new_assistant_message_id = await insert_message(
+                        session_id, "assistant", llm_result["answer"],
+                        sources=sources_payload,
+                        attachments=[generated_attachment] if generated_attachment else None,
+                    )
 
                 # Check sliding window size and summarize in background
                 background_tasks.add_task(
@@ -1381,15 +1421,20 @@ async def _generate_chat_stream(
                 "documents_used": len(rag_result.get("parent_documents", [])),
             },
             "attachments": [generated_attachment] if generated_attachment else [],
+            # Real server-side ids, so the frontend can address THIS turn's
+            # messages in future Redo/Edit/Report calls instead of only the
+            # client-generated placeholder id it created for the streaming bubble.
+            "user_message_id": user_message_id,
+            "message_id": new_assistant_message_id,
         })
         return
 
     except HTTPException as he:
-        await _rollback_user_message(locals().get("user_message_id"))
+        await _rollback_user_message(locals().get("newly_inserted_user_message_id"))
         yield _sse("error", {"detail": he.detail, "status_code": he.status_code})
         return
     except ValueError:
-        await _rollback_user_message(locals().get("user_message_id"))
+        await _rollback_user_message(locals().get("newly_inserted_user_message_id"))
         logger.exception("Configuration error")
         yield _sse("error", {
             "detail": "Server configuration error. Ensure API keys are set.",
@@ -1397,13 +1442,38 @@ async def _generate_chat_stream(
         })
         return
     except Exception:
-        await _rollback_user_message(locals().get("user_message_id"))
+        await _rollback_user_message(locals().get("newly_inserted_user_message_id"))
         logger.exception("Chat API error")
         yield _sse("error", {
             "detail": "An error occurred while processing your request.",
             "status_code": 500,
         })
         return
+
+
+class ReportMessageRequest(BaseModel):
+    reason: Optional[str] = Field(default=None, max_length=2000)
+
+
+@router.post("/{message_id}/report")
+async def report_message(message_id: str, body: ReportMessageRequest, user: dict = Depends(require_auth_dep)):
+    """Report legal issue — authenticated-only (see CLAUDE.md guest-gating decision),
+    so `require_auth` rather than the optional `get_current_user` pattern; the
+    frontend never shows this action to a guest, so there is no path to defend.
+
+    Registered here, before the greedy `/file/{s3_key:path}` routes below — a
+    single non-greedy path segment doesn't actually collide with them (different
+    method, different shape), but this keeps the file's own documented route-order
+    rule intact for whatever greedy route gets added next.
+    """
+    target = await get_message_by_id(message_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="Message not found.")
+    session = await get_session_by_id(target["session_id"])
+    if not session or session["user_id"] != user["id"]:
+        raise HTTPException(status_code=403, detail="Access denied.")
+    report_id = await insert_message_report(message_id, target["session_id"], user["id"], body.reason)
+    return {"id": report_id}
 
 
 @router.get("/file/{s3_key:path}/raw")

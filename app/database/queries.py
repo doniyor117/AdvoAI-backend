@@ -856,6 +856,46 @@ async def set_active_variant(root_id: str, message_id: str) -> None:
         )
 
 
+async def get_paired_message(session_id: str, created_at: str, want_role: str) -> Optional[Dict[str, Any]]:
+    """Finds the message of `want_role` chronologically adjacent to a given
+    timestamp — the user turn a given assistant reply answered (want_role='user',
+    nearest STRICTLY BEFORE), or the assistant reply a given user turn produced
+    (want_role='assistant', nearest STRICTLY AFTER). Searches ALL rows (active or
+    not), since a variant's pairing is fixed at the moment it was created — every
+    variant of chat.py's `_generate_chat_stream` is generated against whichever
+    single user/assistant row was adjacent at that instant, and no concurrent
+    insert can land between them within one session (see CLAUDE.md Findings).
+    Used by /activate to keep the displayed user+assistant turn in sync when the
+    ◀▶ switcher flips one side — flipping only one role used to leave a stale
+    partner rendered above/below the newly active variant."""
+    if want_role == "user":
+        sql = """
+            SELECT id, regenerated_from_id FROM chat_messages
+            WHERE session_id = %s::uuid AND role = 'user' AND created_at < %s
+            ORDER BY created_at DESC LIMIT 1;
+        """
+    else:
+        sql = """
+            SELECT id, regenerated_from_id FROM chat_messages
+            WHERE session_id = %s::uuid AND role = 'assistant' AND created_at > %s
+            ORDER BY created_at ASC LIMIT 1;
+        """
+    # asyncpg binds params by inferred type, not the SQL-text cast — it needs an
+    # actual datetime object for a timestamptz param, not an isoformat string
+    # (every caller here, including the /activate route, passes the isoformat
+    # string get_message_by_id already returns everywhere else in this file).
+    created_at_dt = datetime.fromisoformat(created_at) if isinstance(created_at, str) else created_at
+    async with get_connection() as cur:
+        await cur.execute(sql, (session_id, created_at_dt))
+        row = cur.fetchone()
+    if not row:
+        return None
+    return {
+        "id": str(row["id"]),
+        "root_id": str(row["regenerated_from_id"]) if row.get("regenerated_from_id") else str(row["id"]),
+    }
+
+
 # ── Report legal issue (V12) ────────────────────────────────────────────────
 
 async def insert_message_report(message_id: str, session_id: str, user_id: str, reason: Optional[str]) -> str:

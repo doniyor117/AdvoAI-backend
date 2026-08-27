@@ -35,15 +35,40 @@ def test_activate_variant_404_when_message_not_in_session(mock_get_session, mock
     assert resp.status_code == 404
 
 
+@patch('app.routes.sessions.get_paired_message', new_callable=AsyncMock)
 @patch('app.routes.sessions.set_active_variant', new_callable=AsyncMock)
 @patch('app.routes.sessions.get_message_by_id', new_callable=AsyncMock)
 @patch('app.routes.sessions.get_session_by_id', new_callable=AsyncMock)
-def test_activate_variant_success(mock_get_session, mock_get_message, mock_set_active):
+def test_activate_variant_success(mock_get_session, mock_get_message, mock_set_active, mock_get_paired):
     mock_get_session.return_value = SESSION
-    mock_get_message.return_value = {"id": "msg_2", "session_id": "session_1", "root_id": "msg_1"}
+    mock_get_message.return_value = {
+        "id": "msg_2", "session_id": "session_1", "root_id": "msg_1",
+        "role": "assistant", "created_at": "2024-01-01T00:00:01+00:00",
+    }
+    mock_get_paired.return_value = None
     resp = client.patch("/api/sessions/session_1/messages/msg_2/activate")
     assert resp.status_code == 200
     mock_set_active.assert_awaited_once_with("msg_1", "msg_2")
+
+
+@patch('app.routes.sessions.get_paired_message', new_callable=AsyncMock)
+@patch('app.routes.sessions.set_active_variant', new_callable=AsyncMock)
+@patch('app.routes.sessions.get_message_by_id', new_callable=AsyncMock)
+@patch('app.routes.sessions.get_session_by_id', new_callable=AsyncMock)
+def test_activate_variant_cascades_to_paired_message(mock_get_session, mock_get_message, mock_set_active, mock_get_paired):
+    # Switching an assistant reply back to an older variant used to leave whichever
+    # user text was most recently active rendered above it — including a stale
+    # edited prompt no longer paired with the reply now on screen.
+    mock_get_session.return_value = SESSION
+    mock_get_message.return_value = {
+        "id": "msg_2", "session_id": "session_1", "root_id": "msg_1",
+        "role": "assistant", "created_at": "2024-01-01T00:00:01+00:00",
+    }
+    mock_get_paired.return_value = {"id": "user_msg_orig", "root_id": "user_msg_root"}
+    resp = client.patch("/api/sessions/session_1/messages/msg_2/activate")
+    assert resp.status_code == 200
+    mock_get_paired.assert_awaited_once_with("session_1", "2024-01-01T00:00:01+00:00", "user")
+    assert mock_set_active.await_args_list[-1].args == ("user_msg_root", "user_msg_orig")
 
 
 # ── Regenerate ───────────────────────────────────────────────────────────────

@@ -21,7 +21,7 @@ from app.database.queries import (
     get_message_by_id, get_message_variants, insert_message_variant,
     set_active_variant, get_chunk_memory_turn, remap_chunk_memory_message,
     set_session_share, clear_session_share, get_session_share_token,
-    get_latest_session_message,
+    get_latest_session_message, get_paired_message,
 )
 # Nothing is ever deleted from chat_messages (see CLAUDE.md rules) — the UI's own
 # history fetch must not silently cap below that promise. Shares the same ceiling
@@ -209,10 +209,22 @@ async def list_message_variants(session_id: str, message_id: str, user=Depends(r
 
 @router.patch("/{session_id}/messages/{message_id}/activate")
 async def activate_message_variant(session_id: str, message_id: str, user=Depends(require_auth)):
-    """Switches which variant in a chain is active — the ◀▶ switcher. No generation."""
+    """Switches which variant in a chain is active — the ◀▶ switcher. No generation.
+
+    Also cascades to the paired row of the OTHER role (the user turn this reply
+    answered, or the reply this turn produced) so the two stay in sync: without
+    this, switching an assistant reply back to an older variant left whichever
+    user text was most recently active rendered above it — including a stale
+    edited prompt no longer paired with the reply now on screen."""
     session = _own_session_or_403(await get_session_by_id(session_id), user)
     target = await _own_message_or_404(session_id, message_id)
     await set_active_variant(target["root_id"], message_id)
+
+    want_role = "user" if target["role"] == "assistant" else "assistant"
+    paired = await get_paired_message(session_id, target["created_at"], want_role)
+    if paired:
+        await set_active_variant(paired["root_id"], paired["id"])
+
     return {"message_id": message_id}
 
 

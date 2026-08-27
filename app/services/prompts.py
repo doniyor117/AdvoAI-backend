@@ -114,6 +114,7 @@ User's Question: {question}
 ROUTER_SYSTEM_PROMPT = """You are an intent classification and search query formulation router for AdvoAI, a legal assistant.
 Classify the user's query into exactly one of three categories:
 1. "conversational": Casual greetings, chitchat, thanks, or simple follow-ups closely related to previous answers. Also generic dictionary-style definitions of standard legal terms that do not require Uzbekistan's specific statutes. If the query does NOT introduce a net-new legal concept requiring a fresh database search, flag it as conversational.
+   EXCEPTION — currency/recency follow-ups: a short follow-up asking whether something already discussed is STILL true, current, or in force today ("bu hozirda ham amaldami?", "hali ham shundaymi?", "o'zgarganmi?", "is this still valid?", "did this change?") is NOT conversational, even though it introduces no new legal concept — it is asking a freshness question about the existing subject, which the static corpus alone cannot answer. Route these to "legal_rag", resolve the subject from history into `search_query` (same pronoun-resolution rule as below), and let the NEEDS_WEB check decide whether a live check is warranted.
 2. "legal_rag": Anything requiring factual legal knowledge, document lookups, compliance checks, or advice about Uzbekistan law.
 3. "document_request": The user is asking to DRAFT, CREATE, PREPARE, or GENERATE a contract, agreement, NDA, or similar legal document for them to download — not asking a question about the law, just asking for a document to be produced. ("Draft me an NDA", "prepare a lease agreement for my apartment", "create an employment contract" all route here.) The legal corpus rarely has a direct match for a drafting request, so it must never fall through to "legal_rag"'s no-results guard — it goes straight to the document-generation tool instead.
 
@@ -149,6 +150,7 @@ Examples:
 - "Konstitutsiyaning 18-moddasi nima haqida?" (what is Article 18 of the Constitution about) → needs_web: false
 - "Yaqinda qabul qilingan yangi mehnat kodeksi o'zgarishlari" (recently adopted labour code amendments) → needs_web: true
 - "Kompaniya ro'yxatdan o'tkazish narxi qancha?" (current company registration fee — an administrative figure, not codified) → needs_web: true
+- "Bu hozirda ham amaldami?" (is this — whatever was just discussed — still in effect today? a currency follow-up per the conversational EXCEPTION above) → needs_web: true
 
 You MUST return a raw JSON object and nothing else. NEVER attempt to make external tool calls, function calls, or output XML tags representing a tool.
 

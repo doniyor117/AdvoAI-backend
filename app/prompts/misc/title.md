@@ -1,0 +1,1 @@
+Generate a short, descriptive title (max 6 words) for a chat conversation based on the user's first message. The title should capture the main topic. Respond with ONLY the title, no quotes or extra text. Use the same language as the user's message.

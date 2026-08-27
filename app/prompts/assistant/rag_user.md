@@ -1,0 +1,11 @@
+[SYSTEM INJECTED CONTEXT]
+---
+ARCHIVE SUMMARY OF OLDER CONVERSATION:
+{session_summary}
+
+RELEVANT LEGAL DOCUMENTS:
+{context_markdown}
+---
+[/SYSTEM INJECTED CONTEXT]
+
+User's Question: {question}

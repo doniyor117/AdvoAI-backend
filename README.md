@@ -14,6 +14,8 @@ pinned: false
 
 **The intelligent backend powering the AdvoAI Legal Assistant for Uzbekistan.**
 
+▶️ **Demo video:** [AdvoAI — official walkthrough (1:48)](https://youtu.be/xKLQkc4rE1A)
+
 AdvoAI is a state-of-the-art **Agentic RAG (Retrieval-Augmented Generation)** system built with FastAPI, PostgreSQL (`pgvector`), and the Google GenAI SDK. It provides accurate, context-aware, and highly conversational legal guidance based exclusively on the official laws and codes of the Republic of Uzbekistan.
 
 ---
@@ -47,12 +49,23 @@ When a message arrives, it is intercepted by our powerful reasoning model (Gemma
 - **Implicit Web Scraping**: If the user pastes a URL in their prompt, the backend automatically intercepts it, fetches the webpage concurrently, converts the HTML to Markdown via `MarkItDown`, and injects it into the LLM context along with properly formatted citations.
 - The model generates a highly accurate, grounded, and conversational legal response based *only* on the provided context and uploaded attachments.
 
-### 4. Hybrid Sliding Window History
-To maintain context over long conversations without blowing up token limits:
-- The last 6 messages are kept raw for immediate multi-turn context.
-- Older messages are periodically pushed into a background worker (`FastAPI BackgroundTasks`), where `gemma-4` seamlessly integrates them into a running **Archive Summary**.
+### 4. Verified Citations
+- Every retrieved part is tagged `[REF n]` in the context, and the model ends its answer with a hidden block naming which refs it actually used plus a short verbatim quote from each.
+- The backend strips that block before the user sees it, drops any retrieved-but-unused part from the source list, and passes the quote to the frontend so the exact sentence can be highlighted.
 
-### 5. Dynamic Admin Dashboard & Advanced Control
+### 5. Router-Decided Web Search
+- The router also decides whether a question needs fresh information (recent rule changes, current rates and figures) via a `needs_web` flag.
+- Web search (Exa → Tavily → Serper) is restricted to official and reputable Uzbek domains (`lex.uz`, `gov.uz`, `norma.uz`, …). Each user can veto it from their account settings.
+
+### 6. Session Memory & Autocompaction
+Nothing is ever deleted — every message is stored and rendered forever. What gets *sent to the LLM* is managed instead:
+- **Session chunk memory**: retrieved legal parts are cached per session for the last 3 retrieval turns, so follow-up questions can reuse them without re-fetching or re-injecting the same text.
+- **Autocompaction**: once history + memory approach ~500k tokens (measured with a real `count_tokens` call), older messages are folded into a running **Archive Summary** in the background, while the recent turns stay verbatim.
+
+### 7. Streamed Responses
+`POST /api/chat/` is a Server-Sent Events stream: `status` events ("searching corpus", "searching web", "drafting") fire before each slow step, the finished answer is revealed in small `delta` chunks, and `citations` + `done` close the stream.
+
+### 8. Dynamic Admin Dashboard & Advanced Control
 The AdvoAI Admin panel empowers administrators to tune the AI and manage the system at scale:
 - **No-Code Prompt Injection**: Dynamically override the System Prompts for both the Router and Main LLM directly from the database.
 - **Global UI Copy Control**: Manage frontend UI elements (Welcome titles, Support Emails, Footer text) completely from the backend without editing React code.
@@ -121,7 +134,7 @@ app/
 ├── config.py                # Pydantic settings loaded from .env
 ├── middleware.py             # JWT auth, rate limiting
 ├── database/
-│   ├── connection.py         # Thread-safe PostgreSQL connection pool (psycopg2)
+│   ├── connection.py         # Async PostgreSQL connection pool (asyncpg + pgvector)
 │   ├── queries.py            # Centralized SQL query execution
 │   └── schema_unified.sql    # Complete DB schema (Idempotent)
 ├── ingestion/
@@ -130,14 +143,23 @@ app/
 │   └── main_ingest.py        # End-to-end ingestion orchestrator
 ├── routes/
 │   ├── auth.py               # Registration, Login, Google OAuth
-│   ├── chat.py               # 💬 Core RAG Chat Endpoint
-│   ├── sessions.py           # Chat history management
+│   ├── chat.py               # 💬 Core RAG chat endpoint (SSE stream)
+│   ├── sessions.py           # Chat history, redo/edit variants, sharing
+│   ├── public.py             # Public shared-chat links (no login)
+│   ├── documents.py          # Document viewer endpoints
 │   └── admin.py              # System configuration and document management
+├── prompts/                  # Every LLM prompt as its own .md file
+│   ├── assistant/            # Main system prompt + context templates
+│   ├── router/               # Intent router + needs_web appendix
+│   ├── documents/            # Contract drafting & comparison
+│   ├── summarization/        # Archive summarizer
+│   └── misc/                 # Title generation, ingestion metadata
 └── services/
     ├── embedder.py            # Text embedding via Gemini
     ├── llm_client.py          # 🧠 Agentic Routing, Generation, and Retries
-    ├── prompts.py             # System Prompts & Agent Instructions
-    └── rag_pipeline.py        # pgvector Semantic Search Pipeline
+    ├── prompts.py             # Loads app/prompts/*.md at startup
+    ├── rag_pipeline.py        # pgvector Semantic Search Pipeline
+    └── web_search.py          # Domain-restricted web search with provider fallback
 
 tests/                         # Comprehensive Pytest Suite
 ```

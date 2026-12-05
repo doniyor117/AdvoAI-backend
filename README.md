@@ -1,15 +1,3 @@
----
-title: AdvoAI Backend
-emoji: ⚖️
-colorFrom: blue
-colorTo: indigo
-sdk: docker
-sdk_version: "1.0.0"
-python_version: "3.11"
-app_file: app.py
-pinned: false
----
-
 # ⚖️ AdvoAI Backend
 
 **The intelligent backend powering the AdvoAI Legal Assistant for Uzbekistan.**
@@ -123,6 +111,10 @@ uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 - API is live at `http://localhost:8000`
 - Swagger UI (Interactive API Docs) at `http://localhost:8000/docs`
+
+### 5. Deployment (Railway)
+
+Production runs on [Railway](https://railway.app) from the repo's `Dockerfile`. The container listens on the `$PORT` Railway injects (falling back to `7860` for a local `docker run`). Set `DATABASE_URL`, `GOOGLE_API_KEY`, `JWT_SECRET_KEY` and the other `.env` values as Railway service variables.
 
 ---
 

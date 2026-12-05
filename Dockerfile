@@ -1,10 +1,10 @@
 # ============================================================
-# AdvoAI Backend — Hugging Face Space Dockerfile
+# AdvoAI Backend — Dockerfile (deployed on Railway)
 # ============================================================
 
 FROM python:3.11-slim
 
-# 1. Hugging Face Spaces require running as a non-root user (id 1000)
+# 1. Run as a non-root user (id 1000)
 RUN useradd -m -u 1000 user
 USER user
 ENV PATH="/home/user/.local/bin:$PATH"
@@ -35,8 +35,8 @@ RUN pip install --no-cache-dir --upgrade pip && \
 # 5. Copy the rest of the application
 COPY --chown=user:user . .
 
-# 6. Expose the port required by Hugging Face Spaces
+# 6. Railway injects $PORT; fall back to 7860 for local `docker run`
 EXPOSE 7860
 
-# 7. Start the FastAPI application
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "7860"]
+# 7. Start the FastAPI application (shell form so $PORT expands)
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-7860}"]

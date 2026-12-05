@@ -867,8 +867,8 @@ async def ask_advoai(
         headers={
             "Cache-Control": "no-cache",
             # Reverse-proxy buffering can silently defeat SSE that streams fine in
-            # local dev — this header disables it on the nginx front the HF Space
-            # deployment sits behind. See CLAUDE.md Findings.
+            # local dev — this header disables it on whatever reverse proxy the
+            # deployment sits behind (Railway's edge today). See CLAUDE.md.
             "X-Accel-Buffering": "no",
         },
     )
